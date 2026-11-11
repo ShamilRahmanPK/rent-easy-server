@@ -1,3 +1,4 @@
+import { containsAllItems, unpackList } from "../../lib/listColumn.js";
 import { Router } from "express";
 import type { Prisma } from "@prisma/client";
 import { z } from "zod";
@@ -46,14 +47,15 @@ publicRouter.get("/config", async (_request, response) => {
 
 // Values the search screen needs to build its filters.
 publicRouter.get("/filters", async (_request, response) => {
-  const [cityRows, rent] = await Promise.all([
-    prisma.$queryRaw<Array<{ city: string; count: number }>>`
-      SELECT p."city" AS city, COUNT(*)::int AS count
-      FROM "Unit" u JOIN "Property" p ON p."id" = u."propertyId"
-      WHERE u."status" = 'Vacant' AND p."approvalStatus" = 'Approved' AND p."listingStatus" = 'Listed'
-      GROUP BY p."city" ORDER BY count DESC, p."city" ASC`,
+  const [rawCityRows, rent] = await Promise.all([
+    prisma.$queryRaw<Array<{ city: string; count: bigint | number }>>`
+      SELECT p.city AS city, COUNT(*) AS count
+      FROM Unit u JOIN Property p ON p.id = u.propertyId
+      WHERE u.status = 'Vacant' AND p.approvalStatus = 'Approved' AND p.listingStatus = 'Listed'
+      GROUP BY p.city ORDER BY count DESC, p.city ASC`,
     prisma.unit.aggregate({ where: publiclyVisible, _min: { monthlyRent: true }, _max: { monthlyRent: true } }),
   ]);
+  const cityRows = rawCityRows.map((row) => ({ city: row.city, count: Number(row.count) }));
   const cities = [...cityRows].sort((a, b) => a.city.localeCompare(b.city));
   response.json({
     currency: await getCurrency(),
@@ -79,15 +81,15 @@ publicRouter.get("/listings", async (request, response) => {
     property: {
       approvalStatus: "Approved",
       listingStatus: "Listed",
-      ...(query.city ? { city: { equals: query.city, mode: "insensitive" } } : {}),
+      ...(query.city ? { city: { equals: query.city } } : {}),
       ...(query.propertyType ? { propertyType: query.propertyType } : {}),
-      ...(query.amenities.length > 0 ? { amenities: { hasEvery: query.amenities } } : {}),
+      ...(query.amenities.length > 0 ? { AND: containsAllItems(query.amenities).map((condition) => ({ amenities: condition })) } : {}),
       ...(query.q
         ? {
             OR: [
-              { name: { contains: query.q, mode: "insensitive" } },
-              { city: { contains: query.q, mode: "insensitive" } },
-              { streetAddress: { contains: query.q, mode: "insensitive" } },
+              { name: { contains: query.q } },
+              { city: { contains: query.q } },
+              { streetAddress: { contains: query.q } },
             ],
           }
         : {}),
@@ -168,7 +170,7 @@ publicRouter.get("/listings/:unitId", async (request, response) => {
       yearBuilt: property.yearBuilt,
       totalFloors: property.totalFloors,
       parkingSlots: property.parkingSlots,
-      amenities: property.amenities,
+      amenities: unpackList(property.amenities),
     },
   });
 });

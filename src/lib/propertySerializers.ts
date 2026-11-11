@@ -1,3 +1,4 @@
+import { unpackList } from "./listColumn.js";
 import type { FileAsset, Property, Unit, User } from "@prisma/client";
 import { serializeFile } from "../services/files.js";
 import { formatPropertyCode, formatUnitCode, formatUserCode } from "./formatCode.js";
@@ -38,7 +39,7 @@ export function serializeUnit(unit: UnitWithFiles) {
     availableFrom: unit.availableFrom ? unit.availableFrom.toISOString().slice(0, 10) : null,
     petsAllowed: unit.petsAllowed,
     smokingAllowed: unit.smokingAllowed,
-    features: unit.features,
+    features: unpackList(unit.features),
     description: unit.description,
     status: unit.status,
     photos,
@@ -69,7 +70,7 @@ export function serializeProperty(property: PropertyWithRelations, options: { in
     yearBuilt: property.yearBuilt,
     totalFloors: property.totalFloors,
     parkingSlots: property.parkingSlots,
-    amenities: property.amenities,
+    amenities: unpackList(property.amenities),
     totalUnits: property._count?.units ?? property.units?.length ?? 0,
     ownerId: property.ownerId,
     ...(options.includeOwner && property.owner

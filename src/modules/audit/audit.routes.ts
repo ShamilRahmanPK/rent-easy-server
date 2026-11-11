@@ -23,7 +23,7 @@ auditRouter.get("/", async (request, response) => {
     ...(entity ? { entity } : {}),
     ...(entityId ? { entityId } : {}),
     ...(actorId ? { actorId } : {}),
-    ...(action ? { action: { contains: action, mode: "insensitive" } } : {}),
+    ...(action ? { action: { contains: action } } : {}),
     ...(from || to ? { createdAt: { ...(from ? { gte: from } : {}), ...(to ? { lte: to } : {}) } } : {}),
   };
 

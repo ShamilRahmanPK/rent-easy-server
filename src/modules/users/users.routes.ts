@@ -185,8 +185,8 @@ usersRouter.get("/", requireStaff, async (request, response) => {
     ...(q
       ? {
           OR: [
-            { fullName: { contains: q, mode: "insensitive" } },
-            { email: { contains: q, mode: "insensitive" } },
+            { fullName: { contains: q } },
+            { email: { contains: q } },
             ...(/^\d+$/.test(q) ? [{ userNumber: Number(q) }] : []),
           ],
         }

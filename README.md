@@ -1,6 +1,6 @@
 # RentEasy API
 
-Express, TypeScript, Prisma and Postgres. Implements release 1 of the Business Requirements Document: accounts and roles, properties and units with photos, the approval workflow, public listings, tenancies, notifications and SMTP email.
+Express, TypeScript, Prisma and MySQL (also works on MariaDB). Implements release 1 of the Business Requirements Document: accounts and roles, properties and units with photos, the approval workflow, public listings, tenancies, notifications and SMTP email.
 
 ## Run it
 
@@ -121,7 +121,7 @@ All routes are under `/api`. Errors look like `{ "error": "message", "details": 
 
 ## Deploying on a Hostinger VPS
 
-1. Install Node, Postgres and Nginx. Create the database and a database user.
+1. Install Node, MySQL or MariaDB and Nginx. Create the database and a database user.
 2. Copy the project, then `npm ci`, set `.env` (`NODE_ENV=production`, `MAIL_MODE=smtp`, a long random `JWT_SECRET`, `CLIENT_ORIGIN` and `APP_URL` set to your domain).
 3. `npm run db:deploy && npm run seed && npm run build`.
 4. Run with PM2: `pm2 start dist/server.js --name propy-lease-hub-api`, then `pm2 save` and `pm2 startup`.

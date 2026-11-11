@@ -22,7 +22,7 @@ const statusSchema = z.object({ status: z.enum(["Vacant", "UnderMaintenance"]) }
 
 async function assertUnitNumberFree(propertyId: string, unitNumber: string, exceptUnitId?: string) {
   const clash = await prisma.unit.findFirst({
-    where: { propertyId, unitNumber: { equals: unitNumber, mode: "insensitive" }, ...(exceptUnitId ? { id: { not: exceptUnitId } } : {}) },
+    where: { propertyId, unitNumber: { equals: unitNumber }, ...(exceptUnitId ? { id: { not: exceptUnitId } } : {}) },
   });
   if (clash) throw conflict(`Unit "${unitNumber}" already exists in this property`);
 }
@@ -36,7 +36,7 @@ unitsRouter.post("/properties/:propertyId/units", requireAuth, async (request, r
   await assertUnitNumberFree(property.id, input.unitNumber);
 
   const unit = await prisma.unit.create({
-    data: { ...toUnitData(input), propertyId: property.id, unitNumber: input.unitNumber, unitType: input.unitType, bedrooms: input.bedrooms, bathrooms: input.bathrooms, floorArea: input.floorArea, furnishing: input.furnishing, monthlyRent: input.monthlyRent, features: input.features ?? [] },
+    data: { ...toUnitData(input), propertyId: property.id, unitNumber: input.unitNumber, unitType: input.unitType, bedrooms: input.bedrooms, bathrooms: input.bathrooms, floorArea: input.floorArea, furnishing: input.furnishing, monthlyRent: input.monthlyRent },
     include: { files: true },
   });
   await writeAudit({ request, actorId: user.id, action: "unit.create", entity: "Unit", entityId: unit.id, after: { propertyId: property.id, unitNumber: unit.unitNumber } });

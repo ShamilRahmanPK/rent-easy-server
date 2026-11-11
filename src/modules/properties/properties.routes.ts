@@ -1,3 +1,4 @@
+import { packList } from "../../lib/listColumn.js";
 import { Router } from "express";
 import type { Prisma } from "@prisma/client";
 import { z } from "zod";
@@ -88,10 +89,10 @@ propertiesRouter.post("/", requireAuth, requireVerifiedEmail, async (request, re
   assertCoordinatesPair(input);
 
   const property = await prisma.$transaction(async (tx) => {
-    const created = await tx.property.create({ data: { ...input, amenities: input.amenities ?? [], ownerId: user.id } });
+    const created = await tx.property.create({ data: { ...input, amenities: packList(input.amenities), ownerId: user.id } });
     if (firstHome) {
       await tx.unit.create({
-        data: { ...toUnitData(firstHome), propertyId: created.id, unitNumber: firstHome.unitNumber, unitType: firstHome.unitType, bedrooms: firstHome.bedrooms, bathrooms: firstHome.bathrooms, floorArea: firstHome.floorArea, furnishing: firstHome.furnishing, monthlyRent: firstHome.monthlyRent, features: firstHome.features ?? [] },
+        data: { ...toUnitData(firstHome), propertyId: created.id, unitNumber: firstHome.unitNumber, unitType: firstHome.unitType, bedrooms: firstHome.bedrooms, bathrooms: firstHome.bathrooms, floorArea: firstHome.floorArea, furnishing: firstHome.furnishing, monthlyRent: firstHome.monthlyRent },
       });
     }
     return created;
@@ -113,9 +114,9 @@ propertiesRouter.get("/", requireAuth, async (request, response) => {
     ...(q
       ? {
           OR: [
-            { name: { contains: q, mode: "insensitive" } },
-            { city: { contains: q, mode: "insensitive" } },
-            { streetAddress: { contains: q, mode: "insensitive" } },
+            { name: { contains: q } },
+            { city: { contains: q } },
+            { streetAddress: { contains: q } },
           ],
         }
       : {}),
@@ -153,7 +154,8 @@ propertiesRouter.patch("/:id", requireAuth, async (request, response) => {
     longitude: changes.longitude === undefined ? property.longitude : changes.longitude,
   });
 
-  const updated = await prisma.property.update({ where: { id: property.id }, data: changes });
+  const { amenities, ...otherChanges } = changes;
+  const updated = await prisma.property.update({ where: { id: property.id }, data: { ...otherChanges, ...(amenities === undefined ? {} : { amenities: packList(amenities) }) } });
   await writeAudit({ request, actorId: user.id, action: "property.update", entity: "Property", entityId: property.id, before: property, after: updated });
 
   if (user.id !== property.ownerId) {

@@ -141,7 +141,7 @@ settingsRouter.get("/mail-log", async (request, response) => {
   const where: Prisma.MailJobWhereInput = {
     ...(status ? { status } : {}),
     ...(template ? { template } : {}),
-    ...(to ? { toEmail: { contains: to, mode: "insensitive" } } : {}),
+    ...(to ? { toEmail: { contains: to } } : {}),
   };
   const [total, rows] = await Promise.all([
     prisma.mailJob.count({ where }),

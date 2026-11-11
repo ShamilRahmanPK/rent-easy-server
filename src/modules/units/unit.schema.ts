@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { packList } from "../../lib/listColumn.js";
 import { UNIT_FEATURES, isoDateField, moneyField, toDateOnly } from "../../lib/validation.js";
 
 const halfSteps = (value: number) => Number.isInteger(value * 2);
@@ -27,9 +28,10 @@ export type UnitInput = z.infer<typeof unitFields>;
 
 // Converts validated input to what Prisma stores (the date arrives as text).
 export function toUnitData(input: Partial<UnitInput>) {
-  const { availableFrom, ...rest } = input;
+  const { availableFrom, features, ...rest } = input;
   return {
     ...rest,
+    ...(features === undefined ? {} : { features: packList(features) }),
     ...(availableFrom === undefined ? {} : { availableFrom: availableFrom === null ? null : toDateOnly(availableFrom) }),
   };
 }

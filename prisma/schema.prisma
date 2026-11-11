@@ -3,7 +3,7 @@ generator client {
 }
 
 datasource db {
-  provider = "postgresql"
+  provider = "mysql"
   url      = env("DATABASE_URL")
 }
 
@@ -127,7 +127,7 @@ model User {
   phone              String?
   avatarUrl          String?
   dateOfBirth        DateTime?     @db.Date
-  address            String?
+  address            String? @db.Text
   city               String?
   country            String?
   idType             IdType?
@@ -202,7 +202,7 @@ model Property {
   propertyNumber  Int            @unique @default(autoincrement())
   name            String
   propertyType    PropertyType
-  description     String?
+  description     String? @db.Text
   streetAddress   String
   city            String
   province        String
@@ -214,11 +214,11 @@ model Property {
   yearBuilt       Int?
   totalFloors     Int?
   parkingSlots    Int?
-  amenities       String[]
+  amenities       String   @default("") @db.VarChar(600)
   ownerId         String
   owner           User           @relation("PropertyOwner", fields: [ownerId], references: [id])
   approvalStatus  ApprovalStatus @default(Pending)
-  rejectionReason String?
+  rejectionReason String? @db.Text
   submittedAt     DateTime?
   reviewedById    String?
   reviewedBy      User?          @relation("PropertyReviewer", fields: [reviewedById], references: [id])
@@ -255,8 +255,8 @@ model Unit {
   availableFrom      DateTime?  @db.Date
   petsAllowed        Boolean    @default(false)
   smokingAllowed     Boolean    @default(false)
-  features           String[]
-  description        String?
+  features           String     @default("") @db.VarChar(600)
+  description        String? @db.Text
   status             UnitStatus @default(Vacant)
   createdAt          DateTime   @default(now())
   updatedAt          DateTime   @updatedAt
@@ -319,12 +319,12 @@ model RentRequest {
   unit         Unit              @relation(fields: [unitId], references: [id], onDelete: Cascade)
   userId       String
   user         User              @relation("RentRequester", fields: [userId], references: [id])
-  message      String?
+  message      String? @db.Text
   status       RentRequestStatus @default(Pending)
   decidedById  String?
   decidedBy    User?             @relation("RentRequestDecider", fields: [decidedById], references: [id])
   decidedAt    DateTime?
-  decisionNote String?
+  decisionNote String? @db.Text
   createdAt    DateTime          @default(now())
 
   @@index([status, createdAt])
@@ -340,7 +340,7 @@ model Notification {
   user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
   type      String
   title     String
-  message   String
+  message   String @db.Text
   link      String?
   readAt    DateTime?
   createdAt DateTime  @default(now())
@@ -351,7 +351,7 @@ model Notification {
 model Announcement {
   id             String   @id @default(cuid())
   title          String
-  message        String
+  message        String @db.Text
   audience       String
   sentById       String
   sentBy         User     @relation(fields: [sentById], references: [id])
@@ -362,13 +362,13 @@ model Announcement {
 model MailJob {
   id        String     @id @default(cuid())
   toEmail   String
-  subject   String
-  html      String
-  text      String
+  subject   String @db.VarChar(255)
+  html      String @db.LongText
+  text      String @db.LongText
   template  String
   status    MailStatus @default(Queued)
   attempts  Int        @default(0)
-  lastError String?
+  lastError String? @db.Text
   runAt     DateTime   @default(now())
   sentAt    DateTime?
   createdAt DateTime   @default(now())
@@ -379,8 +379,8 @@ model MailJob {
 
 model EmailTemplate {
   key       String   @id
-  subject   String
-  bodyHtml  String
+  subject   String @db.VarChar(255)
+  bodyHtml  String @db.LongText
   updatedAt DateTime @updatedAt
 }
 
@@ -388,7 +388,7 @@ model EmailTemplate {
 
 model SystemSetting {
   key       String   @id
-  value     String
+  value     String @db.Text
   updatedAt DateTime @updatedAt
 }
 
