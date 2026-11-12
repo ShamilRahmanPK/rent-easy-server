@@ -54,6 +54,18 @@ const staffSchema = z.object({
   role: z.enum(["admin", "super_admin"]),
 });
 
+// An admin creates the account for a tenant. The ID details are optional here but are needed before the tenant can be linked to a home.
+const tenantSchema = z.object({
+  email: emailField,
+  fullName: z.string().trim().min(1, "Full name is required").max(100),
+  phone: phoneField.nullable().optional(),
+  dateOfBirth: isoDateField.nullable().optional(),
+  address: optionalText(300),
+  city: optionalText(100),
+  idType: profileSchema.shape.idType,
+  idNumber: profileSchema.shape.idNumber,
+});
+
 const listQuerySchema = paginationSchema.extend({
   q: z.string().trim().max(100).optional(),
   role: z.enum(["user", "tenant", "owner", "admin", "super_admin"]).optional(),
@@ -174,6 +186,59 @@ usersRouter.post("/staff", requireSuperAdmin, async (request, response) => {
   });
   await writeAudit({ request, actorId: actor.id, action: "user.create_staff", entity: "User", entityId: user.id, after: { email: user.email, role: input.role } });
   response.status(201).json(serializeUser(user));
+});
+
+usersRouter.post("/tenants", requireStaff, async (request, response) => {
+  const actor = currentUser(request);
+  const input = tenantSchema.parse(request.body);
+
+  if (await prisma.user.findUnique({ where: { email: input.email } })) throw conflict("Email already in use");
+  if (input.dateOfBirth && ageInYears(toDateOnly(input.dateOfBirth)) < 18) throw badRequest("Tenants must be 18 or older");
+
+  const user = await prisma.user.create({
+    data: {
+      email: input.email,
+      fullName: input.fullName,
+      phone: input.phone ?? null,
+      dateOfBirth: input.dateOfBirth ? toDateOnly(input.dateOfBirth) : null,
+      address: input.address ?? null,
+      city: input.city ?? null,
+      country: "Philippines",
+      idType: input.idType ?? null,
+      idNumber: input.idNumber ?? null,
+      passwordHash: await bcrypt.hash(randomToken(24), 12),
+      // The admin vouches for the address, and the invitation link below proves the tenant can read this mailbox.
+      emailVerified: true,
+      roles: { create: [{ role: "user" }, { role: "tenant" }] },
+    },
+    include: userInclude,
+  });
+
+  const token = await createAuthToken(user.id, "password_reset", TOKEN_LIFETIME.staff_invite);
+  await queueMail({ to: user.email, template: "tenant_invite", variables: { name: user.fullName, link: appLink(`/reset-password?token=${token}`) } });
+  await prisma.notification.create({
+    data: { userId: user.id, type: "account.welcome", title: "Welcome to RentEasy", message: "Your account was created by our team. You can follow your rental here." },
+  });
+  await writeAudit({ request, actorId: actor.id, action: "user.create_tenant", entity: "User", entityId: user.id, after: { email: user.email } });
+  response.status(201).json(serializeUser(user, { includeIdentity: true }));
+});
+
+usersRouter.post("/:id/id-document", requireStaff, uploadLimiter, documentUpload(1, 10).single("document"), async (request, response) => {
+  const actor = currentUser(request);
+  const target = await prisma.user.findUnique({ where: { id: routeParam(request, "id") } });
+  if (!target) throw notFound("User not found");
+  if (!request.file) throw badRequest('Attach a file in the "document" field');
+
+  const stored = await storePrivateFile(request.file, "ids");
+  const previous = await prisma.fileAsset.findMany({ where: { userId: target.id, kind: "id_document" } });
+  const asset = await prisma.fileAsset.create({
+    data: { kind: "id_document", isPrivate: true, userId: target.id, storagePath: stored.storagePath, sizeBytes: stored.sizeBytes, mimeType: stored.mimeType, originalName: request.file.originalname },
+  });
+  await prisma.user.update({ where: { id: target.id }, data: { idDocumentFileId: asset.id } });
+  await prisma.fileAsset.deleteMany({ where: { id: { in: previous.map((item) => item.id) } } });
+  await removeStoredFiles(...previous.map((item) => item.storagePath));
+  await writeAudit({ request, actorId: actor.id, action: "user.upload_id_document", entity: "User", entityId: target.id, after: { by: "staff" } });
+  response.status(201).json(serializeFile(asset));
 });
 
 usersRouter.get("/", requireStaff, async (request, response) => {

@@ -167,6 +167,15 @@ export const TEMPLATES: Record<string, TemplateDefinition> = {
       paragraph("A RentEasy staff account with the role <strong>{{role}}</strong> was created for you. Set your password to sign in. This link works for 72 hours.") +
       button("Set your password", "{{link}}"),
   },
+  tenant_invite: {
+    essential: true,
+    placeholders: ["name", "link"],
+    subject: "Your RentEasy account is ready",
+    body:
+      paragraph("Hello {{name}},") +
+      paragraph("A RentEasy account was created for you by our team, so you can follow your rental and send requests online. Set your password to sign in. This link works for 72 hours.") +
+      button("Set your password", "{{link}}"),
+  },
   test_email: {
     essential: true,
     placeholders: [],
