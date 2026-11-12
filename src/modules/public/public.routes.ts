@@ -1,4 +1,5 @@
 import { containsAllItems, unpackList } from "../../lib/listColumn.js";
+import { readSessionToken } from "../../lib/session.js";
 import { Router } from "express";
 import type { Prisma } from "@prisma/client";
 import { z } from "zod";
@@ -155,8 +156,11 @@ publicRouter.get("/listings/:unitId", async (request, response) => {
 
   const { property } = unit;
   const unitView = serializeUnit(unit);
+  // Lets the page say "this is your own listing" instead of offering a request that would be refused.
+  const sessionToken = typeof request.cookies?.token === "string" ? readSessionToken(request.cookies.token) : null;
   response.json({
     currency: await getCurrency(),
+    viewerIsOwner: sessionToken !== null && sessionToken.id === property.ownerId,
     unit: unitView,
     gallery: [...unitView.photos, ...photosOf(property.files, "property_photo")],
     property: {

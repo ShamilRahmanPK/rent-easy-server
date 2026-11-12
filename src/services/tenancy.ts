@@ -26,6 +26,7 @@ export async function createTenancy(input: CreateTenancyInput) {
 
   const tenant = await prisma.user.findUnique({ where: { id: input.tenantId } });
   if (!tenant) throw notFound("Tenant not found");
+  if (tenant.id === unit.property.ownerId) throw conflict("The owner of a property cannot be the tenant of their own unit");
   if (tenant.status !== "Active") throw conflict("The tenant's account is not active");
   if (!tenant.emailVerified) throw conflict("The tenant has not verified their email");
   assertIdentityComplete(tenant, "The tenant's");

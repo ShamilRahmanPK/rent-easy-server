@@ -183,6 +183,7 @@ tenanciesRouter.post("/rent-requests/:id/decision", requireAuth, requireStaff, a
   const item = await prisma.rentRequest.findUnique({ where: { id: routeParam(request, "id") }, include: requestInclude });
   if (!item) throw notFound("Request not found");
   if (item.status !== "Pending") throw conflict("This request was already decided");
+  if (item.userId === staff.id) throw forbidden("You cannot decide your own request. Ask another admin.");
 
   if (decision.action === "approve") {
     const tenancy = await createTenancy({
