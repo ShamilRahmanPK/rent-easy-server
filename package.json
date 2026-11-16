@@ -12,7 +12,8 @@
     "db:deploy": "prisma migrate deploy",
     "db:studio": "prisma studio",
     "smoke": "tsx scripts/smoke-test.ts",
-    "seed:demo": "tsx scripts/seed-demo.ts"
+    "seed:demo": "tsx scripts/seed-demo.ts",
+    "client:accounts": "tsx scripts/create-client-accounts.ts"
   },
   "keywords": [],
   "author": "",
