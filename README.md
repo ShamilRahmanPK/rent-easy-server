@@ -27,13 +27,13 @@ After a migration, restart the dev server so it loads the new Prisma client.
 
 ## Roles
 
-`user`, `tenant`, `owner`, `admin`, `super_admin`. A person can hold several at once (for example user, owner and tenant) and the permissions add together. Everyone is a `user`; that role cannot be removed.
+Only the staff roles are managed by hand: `admin` and `super_admin`. Everyone is a `user`. **Owner and tenant are automatic labels**: a person is an owner while they own an approved property and a tenant while they have an active tenancy, so nobody sets them manually (the API answers 400 if you try). Roles add together, so one person can be user, owner and tenant at once.
 
 | Role | How it is obtained |
 | --- | --- |
 | user | Automatically at registration |
-| owner | Automatically when an admin approves their first property |
-| tenant | Automatically when a rent request is approved or an admin links them to a unit; removed when their last tenancy ends |
+| owner | Automatically when an admin approves their first property, or when an ownership transfer to them completes; removed when they own nothing |
+| tenant | Automatically when a rent request is approved or an admin links them to a unit (also by **Add a tenant**); removed when their last tenancy ends |
 | admin, super_admin | Only a super admin creates these (`POST /api/users/staff`) |
 
 Roles and account status are read from the database on every request, so a role change or suspension applies immediately.
@@ -68,13 +68,15 @@ All routes are under `/api`. Errors look like `{ "error": "message", "details": 
 | GET | `/users?q=&role=&status=&page=` | admin, super admin |
 | GET | `/users/:id` | admin, super admin (includes ID details) |
 | PATCH | `/users/:id/status` | `Active`, `Suspended`, `Deactivated`. Admins cannot touch admins |
-| POST / DELETE | `/users/:id/roles[/:role]` | Admin: tenant only. Super admin: tenant, owner, admin, super_admin |
+| POST | `/users/tenants` | Admin or super admin creates a tenant account; they get an email to set their password |
+| POST | `/users/:id/id-document` | Staff upload a person's ID copy (private) |
+| POST / DELETE | `/users/:id/roles[/:role]` | Super admin only, and only `admin` and `super_admin` (owner and tenant are automatic) |
 | POST | `/users/staff` | Super admin creates an admin or super admin; they get a set-password email |
 
 ### Properties and units
 | Method | Path | Notes |
 | --- | --- | --- |
-| POST | `/properties` | Verified email required. Created as a draft. Can include a `unit` object (the first home), saved in the same request |
+| POST | `/properties` | Verified email required. Created as a draft. `kind` is `house`, `flat` or `building`; houses and flats have a `rentMode` of `whole` or `by_room`; a flat needs `buildingName`. Can include a `unit` (the first home) for houses and flats rented whole |
 | GET | `/properties` | Owners see their own; staff see all. `?queue=pending` is the review queue |
 | GET / PATCH | `/properties/:id` | Owner or staff |
 | POST | `/properties/:id/photos` | field `photos`, 3 to 20 images, 5 MB each, resized to large and thumbnail WebP |
@@ -83,7 +85,8 @@ All routes are under `/api`. Errors look like `{ "error": "message", "details": 
 | POST | `/properties/:id/review` | Staff. `{ action: "approve" }` or `{ action: "reject", reason }` |
 | PATCH | `/properties/:id/listing` | `Listed` or `Hidden` |
 | DELETE | `/properties/:id` | Staff. Archives (soft delete) |
-| POST / GET | `/properties/:id/units` | |
+| POST / GET | `/properties/:id/units` | What a unit may be depends on the property: a house or flat rented whole has exactly one unit, rented `by_room` it has rooms or bedspaces only, a building can hold anything. Types: studio, one/two/three bedroom, house, room, bedspace, commercial (a commercial unit needs `commercialUse`) |
+| POST | `/properties/:id/units/bulk` | Whole buildings only. `fromFloor`, `toFloor`, `perFloor`, optional `prefix` and one `template`; numbers are floor then position (301, 302 ..., ground floor G01, basement B101). Up to 300 at once |
 | GET / PATCH / DELETE | `/units/:id` | Delete only if the unit never had a tenant |
 | PATCH | `/units/:id/status` | `Vacant` or `UnderMaintenance` (Occupied comes only from a tenancy) |
 | POST | `/units/:id/photos` | field `photos`, up to 15 |
@@ -91,7 +94,7 @@ All routes are under `/api`. Errors look like `{ "error": "message", "details": 
 | GET | `/files/:id/download` | Private files, owner or staff only |
 
 ### Public site (no login)
-`GET /public/config`, `GET /public/filters` (cities with home counts, rent range),  `GET /public/listings` (filters: `q, city, minRent, maxRent, bedrooms, bathrooms, propertyType, furnishing, amenities=gym,security, sort=newest|price_asc|price_desc, page, pageSize`), `GET /public/listings/:unitId`. Only vacant units of approved, listed properties appear. Images are served from `/uploads/...`.
+`GET /public/config`, `GET /public/filters` (cities with home counts, rent range),  `GET /public/listings` (filters: `q, city, minRent, maxRent, bedrooms, bathrooms, propertyType, rentalType=whole_home|flat|room|bedspace|commercial (several allowed), furnishing, amenities=gym,security, sort=newest|price_asc|price_desc, page, pageSize`), `GET /public/listings/:unitId`. Only vacant units of approved, listed properties appear. Images are served from `/uploads/...`.
 
 ### Renting
 | Method | Path | Notes |
@@ -103,6 +106,22 @@ All routes are under `/api`. Errors look like `{ "error": "message", "details": 
 | POST | `/tenancies` | Staff links a tenant directly |
 | GET | `/tenancies` | Tenant: own. Owner: own properties. Staff: all |
 | POST | `/tenancies/:id/end` | Staff. Unit becomes Vacant again |
+
+### Ownership transfer
+A **handover** (the owner gives a property to a registered, ID-verified person) or a **claim** (someone applies to take it over; the owner has `TRANSFER_RESPONSE_DAYS`, default 14, to answer, after which an admin may decide). Steps: the other side answers, an admin reviews the proof (deed of sale, title), the approved transfer waits `TRANSFER_HOLD_DAYS` (default 7, the current owner can object) and then completes by itself. Whole buildings must be approved by a super admin; nobody reviews a transfer they are part of. Only one transfer can be open per property.
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| POST | `/properties/:id/transfers` | Owner starts a handover: `toEmail`, `message?` |
+| POST | `/properties/:id/claims` | Someone claims: `message` (10+ characters), `acceptsTenancies: true` |
+| GET | `/transfers`, `/transfers/:id` | Own transfers; staff see all (`?queue=review`). Each carries the `actions` the viewer may take now |
+| POST | `/transfers/:id/documents` | Proof, field `documents`, PDF/JPG/PNG, up to 5. By the person who started it or staff. Private |
+| POST | `/transfers/:id/respond` | `accept` (confirm the tenancies; proof must exist) or `decline` |
+| POST | `/transfers/:id/review` | Staff: `approve` or `reject` (with a reason) |
+| POST | `/transfers/:id/object` | The current owner objects during the hold; it goes back to review |
+| POST | `/transfers/:id/cancel` | The person who started it, or staff |
+| POST | `/transfers/:id/complete` | Super admin: finish an approved transfer now |
+| GET | `/properties/:id/ownership-history` | Who owned it before (current owner and staff) |
 
 ### Notifications and announcements
 `GET /notifications`, `GET /notifications/unread-count` (poll every 30 s), `PATCH /notifications/:id/read`, `POST /notifications/read-all`, `DELETE /notifications/:id`. Staff send `POST /announcements` to `all`, `owners` or `tenants`.

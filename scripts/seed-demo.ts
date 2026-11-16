@@ -24,7 +24,8 @@ type UnitSeed = {
   key: string;
   unitNumber: string;
   floor: number;
-  unitType: "studio" | "one_bedroom" | "two_bedroom" | "three_bedroom" | "house" | "room";
+  unitType: "studio" | "one_bedroom" | "two_bedroom" | "three_bedroom" | "house" | "room" | "bedspace" | "commercial";
+  commercialUse?: "retail" | "office" | "warehouse" | "other";
   bedrooms: number;
   bathrooms: number;
   floorArea: number;
@@ -43,6 +44,10 @@ type PropertySeed = {
   owner: "maria" | "jose" | "angela";
   name: string;
   propertyType: "apartment_building" | "condominium" | "house" | "townhouse" | "commercial";
+  kind: "house" | "flat" | "building";
+  rentMode?: "whole" | "by_room";
+  buildingName?: string;
+  associationDues?: number;
   description: string;
   streetAddress: string;
   city: string;
@@ -63,7 +68,7 @@ type PropertySeed = {
 
 const PROPERTIES: PropertySeed[] = [
   {
-    key: "ayala", owner: "maria", name: "Ayala Greenbelt Residences", propertyType: "condominium",
+    key: "ayala", owner: "maria", name: "Ayala Greenbelt Residences", propertyType: "condominium", kind: "building",
     description: "A well-kept tower beside Greenbelt Park, a short walk from restaurants, offices and the Ayala MRT station.",
     streetAddress: "Legazpi Street, Legazpi Village", city: "Makati", province: "Metro Manila", postalCode: "1229", landmark: "Greenbelt Park",
     latitude: 14.5547, longitude: 121.0244, yearBuilt: 2016, totalFloors: 32, parkingSlots: 40,
@@ -75,7 +80,7 @@ const PROPERTIES: PropertySeed[] = [
     ],
   },
   {
-    key: "bgc", owner: "maria", name: "BGC Skyline Tower", propertyType: "condominium",
+    key: "bgc", owner: "maria", name: "BGC Skyline Tower", propertyType: "condominium", kind: "building",
     description: "Modern high-rise in Bonifacio Global City with direct access to the High Street and a 24-hour concierge.",
     streetAddress: "5th Avenue, Bonifacio Global City", city: "Taguig", province: "Metro Manila", postalCode: "1634", landmark: "Bonifacio High Street",
     latitude: 14.5507, longitude: 121.0509, yearBuilt: 2020, totalFloors: 45, parkingSlots: 60,
@@ -86,7 +91,7 @@ const PROPERTIES: PropertySeed[] = [
     ],
   },
   {
-    key: "cebu-lofts", owner: "jose", name: "Cebu IT Park Lofts", propertyType: "apartment_building",
+    key: "cebu-lofts", owner: "jose", name: "Cebu IT Park Lofts", propertyType: "apartment_building", kind: "building",
     description: "Compact lofts for young professionals, a few minutes from the offices at Cebu IT Park and Ayala Center Cebu.",
     streetAddress: "Jose Maria del Mar Street, Lahug", city: "Cebu City", province: "Cebu", postalCode: "6000", landmark: "Cebu IT Park",
     latitude: 10.3279, longitude: 123.9055, yearBuilt: 2018, totalFloors: 8, parkingSlots: 12,
@@ -98,7 +103,7 @@ const PROPERTIES: PropertySeed[] = [
     ],
   },
   {
-    key: "banilad", owner: "jose", name: "Banilad Family House", propertyType: "house",
+    key: "banilad", owner: "jose", name: "Banilad Family House", propertyType: "house", kind: "house",
     description: "A quiet family home with a garden in a gated subdivision, close to schools and the Banilad town centre.",
     streetAddress: "Orchid Street, Villa Verde Subdivision, Banilad", city: "Cebu City", province: "Cebu", postalCode: "6014", landmark: "Banilad Town Centre",
     latitude: 10.3412, longitude: 123.9111, yearBuilt: 2012, totalFloors: 2, parkingSlots: 2,
@@ -108,7 +113,7 @@ const PROPERTIES: PropertySeed[] = [
     ],
   },
   {
-    key: "lanang", owner: "angela", name: "Lanang Premier Townhomes", propertyType: "townhouse",
+    key: "lanang", owner: "angela", name: "Lanang Premier Townhomes", propertyType: "townhouse", kind: "building",
     description: "Two-storey townhomes in a secure community near Abreeza Mall and the Davao riverfront.",
     streetAddress: "Insular Village Phase 2, Lanang", city: "Davao City", province: "Davao del Sur", postalCode: "8000", landmark: "Abreeza Mall",
     latitude: 7.1019, longitude: 125.6477, yearBuilt: 2019, totalFloors: 2, parkingSlots: 10,
@@ -119,7 +124,7 @@ const PROPERTIES: PropertySeed[] = [
     ],
   },
   {
-    key: "baguio", owner: "angela", name: "Session Road Apartments", propertyType: "apartment_building",
+    key: "baguio", owner: "angela", name: "Session Road Apartments", propertyType: "apartment_building", kind: "building",
     description: "Cool-climate apartments a short walk from Session Road, Burnham Park and the public market.",
     streetAddress: "Upper General Luna Road", city: "Baguio", province: "Benguet", postalCode: "2600", landmark: "Session Road",
     latitude: 16.4120, longitude: 120.5960, yearBuilt: 2014, totalFloors: 5, parkingSlots: 6,
@@ -130,7 +135,7 @@ const PROPERTIES: PropertySeed[] = [
     ],
   },
   {
-    key: "iloilo", owner: "jose", name: "Smallville Condo, Iloilo", propertyType: "condominium",
+    key: "iloilo", owner: "jose", name: "Smallville Condo, Iloilo", propertyType: "condominium", kind: "flat", buildingName: "Smallville Condominium", associationDues: 2800,
     description: "A new condominium near Smallville Complex and the Iloilo business district.",
     streetAddress: "Diversion Road, Mandurriao", city: "Iloilo City", province: "Iloilo", postalCode: "5000", landmark: "Smallville Complex",
     latitude: 10.7202, longitude: 122.5621, yearBuilt: 2023, totalFloors: 20, parkingSlots: 25,
@@ -140,13 +145,48 @@ const PROPERTIES: PropertySeed[] = [
     ],
   },
   {
-    key: "tagaytay", owner: "angela", name: "Tagaytay Hillside Cabin", propertyType: "house",
+    key: "tagaytay", owner: "angela", name: "Tagaytay Hillside Cabin", propertyType: "house", kind: "house",
     description: "A cabin with a view of Taal Lake, ideal as a weekend or long-stay home.",
     streetAddress: "Barangay Maharlika East", city: "Tagaytay", province: "Cavite", postalCode: "4120", landmark: "Picnic Grove",
     latitude: 14.1153, longitude: 120.9621, yearBuilt: 2015, totalFloors: 2, parkingSlots: 3,
     amenities: ["garden", "parking", "security"], state: "rejected", hue: 40, ageDays: 6,
     units: [
       { key: "tagaytay-cabin", unitNumber: "Cabin", floor: 0, unitType: "house", bedrooms: 2, bathrooms: 1, floorArea: 85, furnishing: "FullyFurnished", monthlyRent: 35000, securityDeposit: 70000, utilities: "NotIncluded", features: ["balcony", "kitchen_appliances"], description: "Sent back to the owner for a clearer ownership document." },
+    ],
+  },
+  {
+    key: "kamuning-flat", owner: "maria", name: "Shared flat, Kamuning Heights", propertyType: "condominium", kind: "flat", rentMode: "by_room", buildingName: "Kamuning Heights", associationDues: 3200,
+    description: "A three-bedroom flat shared by working professionals. Rent a private room or a single bedspace.",
+    streetAddress: "K-1st Street, Kamuning", city: "Quezon City", province: "Metro Manila", postalCode: "1103", landmark: "Kamuning MRT Station",
+    latitude: 14.6296, longitude: 121.0435, yearBuilt: 2017, totalFloors: 18, parkingSlots: 1,
+    amenities: ["security", "elevator", "cctv"], state: "listed", hue: 20, ageDays: 7,
+    units: [
+      { key: "kam-r1", unitNumber: "Room 1", floor: 9, unitType: "room", bedrooms: 1, bathrooms: 1, floorArea: 14, furnishing: "FullyFurnished", monthlyRent: 11000, securityDeposit: 22000, utilities: "AllIncluded", features: ["air_conditioning", "internet_ready"], description: "Private room with its own bathroom." },
+      { key: "kam-r2", unitNumber: "Room 2", floor: 9, unitType: "room", bedrooms: 1, bathrooms: 1, floorArea: 12, furnishing: "FullyFurnished", monthlyRent: 8500, securityDeposit: 17000, utilities: "AllIncluded", features: ["air_conditioning", "internet_ready"], description: "Private room, shared bathroom." },
+      { key: "kam-b1", unitNumber: "Bed A", floor: 9, unitType: "bedspace", bedrooms: 0, bathrooms: 1, floorArea: 8, furnishing: "FullyFurnished", monthlyRent: 4500, securityDeposit: 4500, utilities: "AllIncluded", features: ["internet_ready"], description: "One bed in a shared room for two." },
+    ],
+  },
+  {
+    key: "sampaloc-dorm", owner: "jose", name: "Sampaloc Student Dorm", propertyType: "apartment_building", kind: "building",
+    description: "A clean, secure dormitory a few minutes from the university belt. Rent a bedspace or a private room.",
+    streetAddress: "Dos Castillas Street, Sampaloc", city: "Manila", province: "Metro Manila", postalCode: "1008", landmark: "University Belt",
+    latitude: 14.6055, longitude: 120.9895, yearBuilt: 2010, totalFloors: 4, parkingSlots: 0,
+    amenities: ["security", "cctv", "generator"], state: "listed", hue: 280, ageDays: 5,
+    units: [
+      { key: "dorm-1a", unitNumber: "101-A", floor: 1, unitType: "bedspace", bedrooms: 0, bathrooms: 1, floorArea: 6, furnishing: "FullyFurnished", monthlyRent: 3500, securityDeposit: 3500, utilities: "AllIncluded", features: ["internet_ready"], description: "Lower bunk in an 4-person room, shared bathroom." },
+      { key: "dorm-1b", unitNumber: "101-B", floor: 1, unitType: "bedspace", bedrooms: 0, bathrooms: 1, floorArea: 6, furnishing: "FullyFurnished", monthlyRent: 3200, securityDeposit: 3200, utilities: "AllIncluded", features: ["internet_ready"], description: "Upper bunk in a 4-person room, shared bathroom." },
+      { key: "dorm-201", unitNumber: "201", floor: 2, unitType: "room", bedrooms: 1, bathrooms: 1, floorArea: 14, furnishing: "SemiFurnished", monthlyRent: 7500, securityDeposit: 15000, utilities: "Partly", features: ["air_conditioning", "internet_ready"], description: "Private air-conditioned room." },
+    ],
+  },
+  {
+    key: "ortigas-center", owner: "angela", name: "Ortigas Business Plaza", propertyType: "commercial", kind: "building",
+    description: "Commercial spaces on the ground and upper floors of a busy business plaza.",
+    streetAddress: "ADB Avenue, Ortigas Center", city: "Pasig", province: "Metro Manila", postalCode: "1605", landmark: "Ortigas Center",
+    latitude: 14.5866, longitude: 121.0615, yearBuilt: 2015, totalFloors: 12, parkingSlots: 80,
+    amenities: ["security", "elevator", "parking", "cctv", "generator"], state: "listed", hue: 200, ageDays: 4,
+    units: [
+      { key: "ortigas-shop", unitNumber: "G-05", floor: 0, unitType: "commercial", commercialUse: "retail", bedrooms: 0, bathrooms: 1, floorArea: 45, furnishing: "Unfurnished", monthlyRent: 85000, securityDeposit: 170000, utilities: "NotIncluded", features: ["air_conditioning"], description: "Ground-floor shop with street frontage." },
+      { key: "ortigas-office", unitNumber: "905", floor: 9, unitType: "commercial", commercialUse: "office", bedrooms: 0, bathrooms: 2, floorArea: 120, furnishing: "SemiFurnished", monthlyRent: 150000, securityDeposit: 300000, utilities: "Partly", features: ["air_conditioning", "internet_ready"], description: "Open-plan office, ready for fit-out." },
     ],
   },
 ];
@@ -195,12 +235,16 @@ async function removeDemo() {
   const units = await prisma.unit.findMany({ where: { propertyId: { in: propertyIds } }, select: { id: true } });
   const unitIds = units.map((unit) => unit.id);
 
+  const transferIds = (await prisma.ownershipTransfer.findMany({ where: { OR: [{ propertyId: { in: propertyIds } }, { initiatedById: { in: ids } }] }, select: { id: true } })).map((item) => item.id);
+  await prisma.ownershipHistory.deleteMany({ where: { OR: [{ propertyId: { in: propertyIds } }, { toUserId: { in: ids } }] } });
+  await prisma.fileAsset.deleteMany({ where: { transferId: { in: transferIds } } });
+  await prisma.ownershipTransfer.deleteMany({ where: { id: { in: transferIds } } });
   await prisma.tenancy.deleteMany({ where: { OR: [{ unitId: { in: unitIds } }, { tenantId: { in: ids } }] } });
   await prisma.rentRequest.deleteMany({ where: { OR: [{ unitId: { in: unitIds } }, { userId: { in: ids } }] } });
   await prisma.property.deleteMany({ where: { id: { in: propertyIds } } });
   await prisma.announcement.deleteMany({ where: { title: { startsWith: "[Demo] " } } });
   await prisma.mailJob.deleteMany({ where: { toEmail: { endsWith: DEMO_DOMAIN } } });
-  await prisma.auditLog.deleteMany({ where: { entityId: { in: [...propertyIds, ...unitIds, ...ids] } } });
+  await prisma.auditLog.deleteMany({ where: { entityId: { in: [...propertyIds, ...unitIds, ...ids, ...transferIds] } } });
   await prisma.user.deleteMany({ where: { id: { in: ids } } });
   console.log(`Removed ${ids.length} demo accounts and ${propertyIds.length} properties. Photo files stay on the website's disk (they are small).`);
 }
@@ -261,7 +305,7 @@ async function main() {
     const approved = seed.state === "listed";
     const property = await prisma.property.create({
       data: {
-        name: seed.name, propertyType: seed.propertyType, description: seed.description, streetAddress: seed.streetAddress, city: seed.city, province: seed.province,
+        name: seed.name, propertyType: seed.propertyType, kind: seed.kind, rentMode: seed.rentMode ?? "whole", buildingName: seed.buildingName ?? null, associationDues: seed.associationDues ?? null, description: seed.description, streetAddress: seed.streetAddress, city: seed.city, province: seed.province,
         postalCode: seed.postalCode, landmark: seed.landmark, country: "Philippines", latitude: seed.latitude, longitude: seed.longitude,
         yearBuilt: seed.yearBuilt, totalFloors: seed.totalFloors, parkingSlots: seed.parkingSlots, amenities: packList(seed.amenities), ownerId: owner.id,
         approvalStatus: approved ? "Approved" : seed.state === "rejected" ? "Rejected" : "Pending",
@@ -275,7 +319,7 @@ async function main() {
     for (const unit of seed.units) {
       const created = await prisma.unit.create({
         data: {
-          propertyId: property.id, unitNumber: unit.unitNumber, floor: unit.floor, unitType: unit.unitType, bedrooms: unit.bedrooms, bathrooms: unit.bathrooms,
+          propertyId: property.id, unitNumber: unit.unitNumber, floor: unit.floor, unitType: unit.unitType, commercialUse: unit.commercialUse ?? null, bedrooms: unit.bedrooms, bathrooms: unit.bathrooms,
           floorArea: unit.floorArea, furnishing: unit.furnishing, monthlyRent: unit.monthlyRent, securityDeposit: unit.securityDeposit, minLeaseMonths: 6,
           noticePeriodMonths: 1, utilities: unit.utilities, availableFrom: dateOnly(daysAgo(-7)), petsAllowed: unit.pets ?? false, smokingAllowed: false,
           features: packList(unit.features), description: unit.description, status: unit.status ?? "Vacant", createdAt: daysAgo(seed.ageDays),
@@ -311,6 +355,27 @@ async function main() {
   await tenancy(tenants.bea.id, "lanang-b", "Active", 15);
   await tenancy(tenants.ramon.id, "baguio-2a", "Ended", 210, 30);
 
+  // ── Ownership transfers: one waiting for review, one claim waiting for the owner, one finished.
+  const handover = await prisma.ownershipTransfer.create({
+    data: {
+      propertyId: propertyIds["banilad"], kind: "handover", status: "InReview", initiatedById: owners.jose.id, fromOwnerId: owners.jose.id, toUserId: tenants.carlo.id,
+      message: "I am selling the house to Carlo. The deed of sale is attached.", acceptsTenancies: true, respondedAt: daysAgo(2), createdAt: daysAgo(3),
+    },
+  });
+  await prisma.ownershipTransfer.create({
+    data: {
+      propertyId: propertyIds["cebu-lofts"], kind: "claim", status: "AwaitingResponse", initiatedById: renters.lea.id, fromOwnerId: owners.jose.id, toUserId: renters.lea.id,
+      message: "I bought the building from Jose's family and have the new title in my name.", acceptsTenancies: true, responseDeadline: daysAgo(-11), createdAt: daysAgo(3),
+    },
+  });
+  const finished = await prisma.ownershipTransfer.create({
+    data: {
+      propertyId: propertyIds["baguio"], kind: "handover", status: "Completed", initiatedById: owners.maria.id, fromOwnerId: owners.maria.id, toUserId: owners.angela.id,
+      message: "Sold to Angela.", acceptsTenancies: true, respondedAt: daysAgo(19), reviewedById: admin.id, reviewedAt: daysAgo(17), decisionNote: "Documents verified.", effectiveAt: daysAgo(10), completedAt: daysAgo(10), createdAt: daysAgo(21),
+    },
+  });
+  await prisma.ownershipHistory.create({ data: { propertyId: propertyIds["baguio"], fromUserId: owners.maria.id, toUserId: owners.angela.id, transferId: finished.id, effectiveAt: daysAgo(10) } });
+
   // ── Notifications ──
   const notify = (userId: string, type: string, title: string, message: string, link: string | null, ageDays: number, read: boolean) =>
     prisma.notification.create({ data: { userId, type, title, message, link, createdAt: daysAgo(ageDays), readAt: read ? daysAgo(Math.max(0, ageDays - 1)) : null } });
@@ -319,6 +384,8 @@ async function main() {
   await notify(admin.id, "rent_request.created", "New rent request", "Lea Ramos asked to rent unit 18C at Ayala Greenbelt Residences.", "/admin/rent-requests", 2, false);
   await notify(admin.id, "rent_request.created", "New rent request", "Paolo Garcia asked to rent unit L-205 at Cebu IT Park Lofts.", "/admin/rent-requests", 1, false);
   await notify(admin.id, "user.registered", "New member joined", "Paolo Garcia created an account.", "/admin/people", 11, true);
+  await notify(admin.id, "transfer.review", "Ownership transfer to review", "Banilad Family House: Jose Reyes to Carlo Mendoza.", "/admin/transfers", 2, false);
+  await notify(owners.jose.id, "transfer.update", "Someone claims your property", "Lea Ramos applied to take over Cebu IT Park Lofts. Open the request to respond.", `/transfers/${(await prisma.ownershipTransfer.findFirstOrThrow({ where: { propertyId: propertyIds["cebu-lofts"], kind: "claim" } })).id}`, 3, false);
   await notify(owners.maria.id, "property.approved", "Your property is listed", "Ayala Greenbelt Residences was approved and is now visible to renters.", "/owner/properties", 27, true);
   await notify(owners.maria.id, "rent_request.created", "A renter is interested", "Lea Ramos asked to rent unit 18C.", "/owner/properties", 2, false);
   await notify(owners.jose.id, "property.approved", "Your property is listed", "Cebu IT Park Lofts was approved and is now visible to renters.", "/owner/properties", 19, true);
@@ -352,7 +419,7 @@ async function main() {
     await prisma.auditLog.create({ data: { actorId: admin.id, action, entity, entityId: propertyIds[key], ip: "203.0.113.10", createdAt: daysAgo(age), after: { demo: true } as Prisma.InputJsonValue } });
   }
 
-  console.log("Demo data added: 3 owners, 3 tenants, 2 renters, 8 properties (6 listed, 1 waiting for review, 1 sent back), 15 homes, 6 rent requests, 3 tenancies.");
+  console.log("Demo data added: 3 owners, 3 tenants, 2 renters, 11 properties (9 listed, 1 waiting for review, 1 sent back; houses, flats, rooms, bedspaces, buildings and commercial), 6 rent requests, 3 tenancies, 3 ownership transfers.");
 
   // ── Photos, uploaded through the running website ──
   const site = process.env.DEMO_SITE_URL?.replace(/\/+$/, "");
@@ -373,6 +440,23 @@ async function main() {
     const response = await fetch(`${site}/api${path}`, { method: "POST", headers: { Cookie: cookie }, body: form });
     if (!response.ok) throw new Error(`Photo upload failed for ${path} (${response.status}): ${(await response.text()).slice(0, 200)}`);
   };
+
+  // Every demo person gets an ID copy, so the identity checks pass when you approve things during the demo.
+  const idForm = async () => {
+    const form = new FormData();
+    form.append("document", new Blob([new Uint8Array(Buffer.from("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF"))], { type: "application/pdf" }), "demo-id.pdf");
+    return form;
+  };
+  for (const person of [...Object.values(owners), ...Object.values(tenants), ...Object.values(renters)]) {
+    const response = await fetch(`${site}/api/users/${person.id}/id-document`, { method: "POST", headers: { Cookie: cookie }, body: await idForm() });
+    if (!response.ok) throw new Error(`ID upload failed for ${person.email} (${response.status})`);
+  }
+  console.log("ID copies added for the demo people");
+  const proofForm = new FormData();
+  proofForm.append("documents", new Blob([new Uint8Array(Buffer.from("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF"))], { type: "application/pdf" }), "deed-of-sale.pdf");
+  const proofResponse = await fetch(`${site}/api/transfers/${handover.id}/documents`, { method: "POST", headers: { Cookie: cookie }, body: proofForm });
+  if (!proofResponse.ok) throw new Error(`Proof upload failed (${proofResponse.status})`);
+  console.log("Deed of sale attached to the pending transfer");
 
   for (const seed of PROPERTIES) {
     await upload(`/properties/${propertyIds[seed.key]}/photos`, seed.name, seed.hue);
