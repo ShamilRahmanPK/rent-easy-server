@@ -14,11 +14,14 @@ import { PrismaClient, type Role } from "@prisma/client";
 //
 // Passwords are random and are printed once at the end. They are not saved anywhere. An account that already exists
 // is left as it is (its password is not changed) unless you add "-- --reset-passwords".
+// To give every account the SAME password instead, set CLIENT_PASSWORD (8 to 72 characters) when you run it. It then applies to
+// all five accounts, new or existing, and is not printed or saved. Choose it carefully: the admin accounts are on the live site.
 // Photos and ID copies are stored on the website's disk, so they are uploaded through the running website (DEMO_SITE_URL).
 
 const prisma = new PrismaClient();
 const DOMAIN = (process.env.CLIENT_EMAIL_DOMAIN ?? "guest.renteasy.ph").replace(/^@/, "");
 const RESET = process.argv.includes("--reset-passwords");
+const SHARED = process.env.CLIENT_PASSWORD ?? null;
 const DAY = 24 * 60 * 60 * 1000;
 const dateOnly = (date: Date) => new Date(date.toISOString().slice(0, 10) + "T00:00:00.000Z");
 
@@ -64,6 +67,7 @@ async function sendWithRetry(label: string, send: () => Promise<Response>): Prom
 }
 
 async function main() {
+  if (SHARED !== null && (SHARED.length < 8 || SHARED.length > 72)) throw new Error("CLIENT_PASSWORD must be between 8 and 72 characters");
   const adminEmail = process.env.SEED_SUPER_ADMIN_EMAIL?.trim().toLowerCase();
   const adminPassword = process.env.SEED_SUPER_ADMIN_PASSWORD;
   const site = process.env.DEMO_SITE_URL?.replace(/\/+$/, "");
@@ -77,7 +81,7 @@ async function main() {
   for (const person of PEOPLE) {
     const email = emailFor(person.kind);
     const existing = await prisma.user.findUnique({ where: { email } });
-    const password = !existing || RESET ? makePassword() : null;
+    const password = SHARED ?? (!existing || RESET ? makePassword() : null);
     const passwordHash = password ? await bcrypt.hash(password, 12) : undefined;
     const staffRole = person.kind === "admin" || person.kind === "super_admin" ? person.kind : null;
     const roles: Role[] = ["user", ...(staffRole ? [staffRole] : [])];
@@ -180,9 +184,9 @@ async function main() {
   console.log("-".repeat(14 + 36 + 16));
   for (const person of PEOPLE) {
     const account = accounts.get(person.kind)!;
-    console.log(person.label.padEnd(14) + account.email.padEnd(36) + (account.password ?? "(unchanged, already existed)"));
+    console.log(person.label.padEnd(14) + account.email.padEnd(36) + (SHARED !== null ? "(the shared password you set)" : account.password ?? "(unchanged, already existed)"));
   }
-  console.log("\nCopy the passwords now. They are not shown again. Add \"-- --reset-passwords\" to make new ones.");
+  console.log(SHARED !== null ? "\nEvery account uses the password you gave in CLIENT_PASSWORD." : "\nCopy the passwords now. They are not shown again. Add \"-- --reset-passwords\" to make new ones.");
 }
 
 main()
