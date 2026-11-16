@@ -7,7 +7,8 @@ const halfSteps = (value: number) => Number.isInteger(value * 2);
 export const unitFields = z.object({
   unitNumber: z.string().trim().min(1, "Unit number is required").max(30),
   floor: z.coerce.number().int().min(-5).max(200).nullable().optional(),
-  unitType: z.enum(["studio", "one_bedroom", "two_bedroom", "three_bedroom", "house", "room"]),
+  unitType: z.enum(["studio", "one_bedroom", "two_bedroom", "three_bedroom", "house", "room", "bedspace", "commercial"]),
+  commercialUse: z.enum(["retail", "office", "warehouse", "other"]).nullable().optional(),
   bedrooms: z.coerce.number().int().min(0).max(20),
   bathrooms: z.coerce.number().min(0).max(20).refine(halfSteps, "Bathrooms go in steps of 0.5, for example 1, 1.5, 2"),
   floorArea: moneyField.max(100_000),

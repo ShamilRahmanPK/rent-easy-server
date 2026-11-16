@@ -14,6 +14,7 @@ import { currentUser, isStaff, isSuperAdmin, requireAuth, requireStaff, requireV
 import { uploadLimiter } from "../../middleware/rateLimit.js";
 import { documentUpload, imageUpload } from "../../middleware/upload.js";
 import { assertIdentityComplete, grantRole } from "../../services/accounts.js";
+import { assertUnitFitsProperty } from "../../services/unitRules.js";
 import { removeStoredFiles, serializeFile, storeImage, storePrivateFile } from "../../services/files.js";
 import { notifyAdmins, notifyUser } from "../../services/notifications.js";
 import {
@@ -43,10 +44,26 @@ const propertyFields = z.object({
   totalFloors: z.coerce.number().int().min(1).max(200).nullable().optional(),
   parkingSlots: z.coerce.number().int().min(0).max(10000).nullable().optional(),
   amenities: z.array(z.enum(AMENITIES)).max(AMENITIES.length).optional(),
+  kind: z.enum(["house", "flat", "building"]),
+  rentMode: z.enum(["whole", "by_room"]),
+  buildingName: z.string().trim().max(120).nullable().optional(),
+  associationDues: z.coerce.number().min(0).max(9_999_999).nullable().optional(),
+  lotArea: z.coerce.number().min(0).max(1_000_000).nullable().optional(),
 });
 
+type KindFields = { kind: "house" | "flat" | "building"; rentMode: "whole" | "by_room"; propertyType: string; buildingName?: string | null };
+
+// What each kind of property needs, so a house, a flat and a building are never mixed up.
+function assertKindRules({ kind, rentMode, propertyType, buildingName }: KindFields) {
+  if (kind === "building" && rentMode === "by_room") throw badRequest("A whole building lists its units one by one. Room by room is for houses and flats");
+  if (kind === "flat" && !buildingName?.trim()) throw badRequest("Say which building the flat is in");
+  if (kind === "house" && !["house", "townhouse"].includes(propertyType)) throw badRequest("A house is a house or a townhouse");
+  if (kind === "flat" && !["condominium", "apartment_building"].includes(propertyType)) throw badRequest("A flat is in a condominium or an apartment building");
+  if (propertyType === "commercial" && kind !== "building") throw badRequest("Commercial properties are listed as a whole building");
+}
+
 // A new property may come with its first home, so one short form is enough to start a listing.
-const createSchema = propertyFields.extend({ unit: unitFields.optional() });
+const createSchema = propertyFields.extend({ kind: propertyFields.shape.kind.default("building"), rentMode: propertyFields.shape.rentMode.default("whole"), unit: unitFields.optional() });
 const updateSchema = propertyFields.partial().strict();
 
 function assertCoordinatesPair(data: { latitude?: number | null; longitude?: number | null }) {
@@ -87,6 +104,8 @@ propertiesRouter.post("/", requireAuth, requireVerifiedEmail, async (request, re
   const user = currentUser(request);
   const { unit: firstHome, ...input } = createSchema.parse(request.body);
   assertCoordinatesPair(input);
+  assertKindRules(input);
+  if (firstHome) assertUnitFitsProperty(input, firstHome, 0);
 
   const property = await prisma.$transaction(async (tx) => {
     const created = await tx.property.create({ data: { ...input, amenities: packList(input.amenities), ownerId: user.id } });
@@ -154,6 +173,12 @@ propertiesRouter.patch("/:id", requireAuth, async (request, response) => {
     longitude: changes.longitude === undefined ? property.longitude : changes.longitude,
   });
 
+  // The kind and the way it is rented decide which units are allowed, so they only change while there are none.
+  const merged = { kind: changes.kind ?? property.kind, rentMode: changes.rentMode ?? property.rentMode, propertyType: changes.propertyType ?? property.propertyType, buildingName: changes.buildingName !== undefined ? changes.buildingName : property.buildingName };
+  assertKindRules(merged);
+  if ((changes.kind && changes.kind !== property.kind) || (changes.rentMode && changes.rentMode !== property.rentMode)) {
+    if ((await prisma.unit.count({ where: { propertyId: property.id } })) > 0) throw conflict("Remove the units first. The kind and the way a property is rented can only change while it has none");
+  }
   const { amenities, ...otherChanges } = changes;
   const updated = await prisma.property.update({ where: { id: property.id }, data: { ...otherChanges, ...(amenities === undefined ? {} : { amenities: packList(amenities) }) } });
   await writeAudit({ request, actorId: user.id, action: "property.update", entity: "Property", entityId: property.id, before: property, after: updated });

@@ -46,6 +46,7 @@ const statusSchema = z.object({
   note: z.string().trim().max(500).optional(),
 });
 
+// Owner and tenant are not set by hand: they follow from what a person owns and rents. Only staff roles are granted here.
 const grantableRoleSchema = z.object({ role: z.enum(["tenant", "owner", "admin", "super_admin"]) });
 
 const staffSchema = z.object({
@@ -325,8 +326,8 @@ usersRouter.patch("/:id/status", requireStaff, async (request, response) => {
 // Which roles each kind of admin may grant or remove. Everyone always keeps the base "user" role.
 function assertMayChangeRole(actor: AuthUser, role: Role) {
   if (role === "user") throw badRequest('The "user" role cannot be changed');
-  if (isSuperAdmin(actor)) return;
-  if (role !== "tenant") throw forbidden("Admins can only change the tenant role");
+  if (role === "tenant" || role === "owner") throw badRequest("Owner and tenant follow automatically from what a person owns and rents, so they cannot be set by hand");
+  if (!isSuperAdmin(actor)) throw forbidden("Only a super admin can change admin roles");
 }
 
 function roleChangeText(role: Role, granted: boolean) {
@@ -365,13 +366,6 @@ usersRouter.delete("/:id/roles/:role", requireStaff, async (request, response) =
   const { target } = await loadManageableTarget(actor, routeParam(request, "id"));
 
   if (role === "super_admin") await assertNotLastSuperAdmin(target.id);
-  if (role === "tenant" && (await prisma.tenancy.count({ where: { tenantId: target.id, status: "Active" } })) > 0) {
-    throw conflict("End the person's active tenancy before removing the tenant role");
-  }
-  if (role === "owner" && (await prisma.property.count({ where: { ownerId: target.id, listingStatus: { not: "Archived" } } })) > 0) {
-    throw conflict("This person still owns properties. Archive them first.");
-  }
-
   const removed = await prisma.$transaction((tx) => revokeRole(tx, target.id, role));
   if (!removed) throw conflict("The person does not have this role");
 

@@ -23,6 +23,15 @@ const publiclyVisible: Prisma.UnitWhereInput = {
   property: { approvalStatus: "Approved", listingStatus: "Listed" },
 };
 
+// What renters pick on the search page, and the unit types behind each choice.
+const RENTAL_TYPE_UNITS = {
+  whole_home: ["house"],
+  flat: ["studio", "one_bedroom", "two_bedroom", "three_bedroom"],
+  room: ["room"],
+  bedspace: ["bedspace"],
+  commercial: ["commercial"],
+} as const;
+
 const listingQuerySchema = z.object({
   page: z.coerce.number().int().min(1).default(1),
   pageSize: z.coerce.number().int().min(1).max(50).default(12),
@@ -33,6 +42,12 @@ const listingQuerySchema = z.object({
   bedrooms: z.coerce.number().int().min(0).max(20).optional(),
   bathrooms: z.coerce.number().min(0).max(20).optional(),
   propertyType: z.enum(["apartment_building", "condominium", "house", "townhouse", "commercial"]).optional(),
+  // What kind of place: "whole_home", "flat", "room", "bedspace" or "commercial"; several can be combined with commas.
+  rentalType: z
+    .string()
+    .optional()
+    .transform((value) => (value ? value.split(",").map((item) => item.trim()).filter(Boolean) : []))
+    .pipe(z.array(z.enum(["whole_home", "flat", "room", "bedspace", "commercial"]))),
   furnishing: z.enum(["Unfurnished", "SemiFurnished", "FullyFurnished"]).optional(),
   amenities: z
     .string()
@@ -79,6 +94,7 @@ publicRouter.get("/listings", async (request, response) => {
     ...(query.bedrooms !== undefined ? { bedrooms: { gte: query.bedrooms } } : {}),
     ...(query.bathrooms !== undefined ? { bathrooms: { gte: query.bathrooms } } : {}),
     ...(query.furnishing ? { furnishing: query.furnishing } : {}),
+    ...(query.rentalType.length > 0 ? { unitType: { in: query.rentalType.flatMap((type) => RENTAL_TYPE_UNITS[type]) } } : {}),
     property: {
       approvalStatus: "Approved",
       listingStatus: "Listed",
@@ -120,6 +136,7 @@ publicRouter.get("/listings", async (request, response) => {
       code: formatUnitCode(unit.unitSerial),
       unitNumber: unit.unitNumber,
       unitType: unit.unitType,
+      commercialUse: unit.commercialUse,
       bedrooms: unit.bedrooms,
       bathrooms: money(unit.bathrooms),
       floorArea: money(unit.floorArea),
@@ -136,6 +153,8 @@ publicRouter.get("/listings", async (request, response) => {
         code: formatPropertyCode(unit.property.propertyNumber),
         name: unit.property.name,
         propertyType: unit.property.propertyType,
+        kind: unit.property.kind,
+        buildingName: unit.property.buildingName,
         city: unit.property.city,
         province: unit.property.province,
         landmark: unit.property.landmark,
@@ -168,6 +187,9 @@ publicRouter.get("/listings/:unitId", async (request, response) => {
       code: formatPropertyCode(property.propertyNumber),
       name: property.name,
       propertyType: property.propertyType,
+      kind: property.kind,
+      buildingName: property.buildingName,
+      associationDues: money(property.associationDues),
       description: property.description,
       address: { street: property.streetAddress, city: property.city, province: property.province, postalCode: property.postalCode, landmark: property.landmark, country: property.country },
       location: property.latitude !== null && property.longitude !== null ? { latitude: property.latitude, longitude: property.longitude } : null,

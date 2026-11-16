@@ -12,6 +12,9 @@ import { imageUpload } from "../../middleware/upload.js";
 import { removeStoredFiles, serializeFile, storeImage } from "../../services/files.js";
 import { notifyUser } from "../../services/notifications.js";
 import { MAX_UNIT_PHOTOS, loadManageableProperty, loadManageableUnit } from "../../services/propertyAccess.js";
+import { assertUnitFitsProperty, countOtherUnits } from "../../services/unitRules.js";
+import { packList } from "../../lib/listColumn.js";
+import { toDateOnly } from "../../lib/validation.js";
 
 // Mounted at /api. Authentication is added per route so public routes mounted later are not affected.
 const unitsRouter = Router();
@@ -34,6 +37,7 @@ unitsRouter.post("/properties/:propertyId/units", requireAuth, async (request, r
 
   const input = createUnitSchema.parse(request.body);
   await assertUnitNumberFree(property.id, input.unitNumber);
+  assertUnitFitsProperty(property, input, await countOtherUnits(property.id));
 
   const unit = await prisma.unit.create({
     data: { ...toUnitData(input), propertyId: property.id, unitNumber: input.unitNumber, unitType: input.unitType, bedrooms: input.bedrooms, bathrooms: input.bathrooms, floorArea: input.floorArea, furnishing: input.furnishing, monthlyRent: input.monthlyRent },
@@ -41,6 +45,59 @@ unitsRouter.post("/properties/:propertyId/units", requireAuth, async (request, r
   });
   await writeAudit({ request, actorId: user.id, action: "unit.create", entity: "Unit", entityId: unit.id, after: { propertyId: property.id, unitNumber: unit.unitNumber } });
   response.status(201).json(serializeUnit(unit));
+});
+
+// Adds many units at once to a building: for every floor from..to, "perFloor" units sharing one template.
+// Numbers are floor then position, so floor 3 with 4 units gives 301, 302, 303, 304 (ground floor is G01, basement B101).
+const bulkSchema = z.object({
+  fromFloor: z.coerce.number().int().min(-5).max(200),
+  toFloor: z.coerce.number().int().min(-5).max(200),
+  perFloor: z.coerce.number().int().min(1).max(50),
+  prefix: z.string().trim().max(10).optional(),
+  template: unitFields.omit({ unitNumber: true, floor: true }),
+});
+
+const MAX_BULK_UNITS = 300;
+
+function bulkUnitNumber(prefix: string, floor: number, position: number): string {
+  const slot = String(position).padStart(2, "0");
+  const level = floor === 0 ? "G" : floor < 0 ? `B${Math.abs(floor)}` : String(floor);
+  return `${prefix}${level}${slot}`;
+}
+
+unitsRouter.post("/properties/:propertyId/units/bulk", requireAuth, async (request, response) => {
+  const user = currentUser(request);
+  const property = await loadManageableProperty(user, routeParam(request, "propertyId"));
+  if (property.listingStatus === "Archived") throw conflict("This property is archived");
+  if (property.kind !== "building") throw conflict("Adding many units at once is for whole buildings");
+
+  const input = bulkSchema.parse(request.body);
+  if (input.toFloor < input.fromFloor) throw badRequest("The last floor must not be below the first floor");
+  const floors = input.toFloor - input.fromFloor + 1;
+  if (floors * input.perFloor > MAX_BULK_UNITS) throw unprocessable(`At most ${MAX_BULK_UNITS} units can be added at once`);
+
+  assertUnitFitsProperty(property, input.template, 0);
+  const numbers: Array<{ unitNumber: string; floor: number }> = [];
+  for (let floor = input.fromFloor; floor <= input.toFloor; floor += 1) {
+    for (let position = 1; position <= input.perFloor; position += 1) numbers.push({ unitNumber: bulkUnitNumber(input.prefix ?? "", floor, position), floor });
+  }
+  const clashes = await prisma.unit.findMany({ where: { propertyId: property.id, unitNumber: { in: numbers.map((item) => item.unitNumber) } }, select: { unitNumber: true } });
+  if (clashes.length > 0) throw conflict(`These unit numbers already exist: ${clashes.slice(0, 5).map((item) => item.unitNumber).join(", ")}${clashes.length > 5 ? "…" : ""}`);
+
+  const { availableFrom, features, ...rest } = input.template;
+  await prisma.unit.createMany({
+    data: numbers.map(({ unitNumber, floor }) => ({
+      ...rest,
+      unitNumber,
+      floor,
+      propertyId: property.id,
+      features: packList(features),
+      availableFrom: availableFrom ? toDateOnly(availableFrom) : null,
+    })),
+  });
+  await writeAudit({ request, actorId: user.id, action: "unit.bulk_create", entity: "Property", entityId: property.id, after: { count: numbers.length } });
+  const created = await prisma.unit.findMany({ where: { propertyId: property.id, unitNumber: { in: numbers.map((item) => item.unitNumber) } }, include: { files: true }, orderBy: { unitNumber: "asc" } });
+  response.status(201).json(created.map(serializeUnit));
 });
 
 unitsRouter.get("/properties/:propertyId/units", requireAuth, async (request, response) => {
@@ -61,6 +118,13 @@ unitsRouter.patch("/units/:id", requireAuth, async (request, response) => {
   const changes = updateUnitSchema.parse(request.body);
 
   if (changes.unitNumber) await assertUnitNumberFree(unit.propertyId, changes.unitNumber, unit.id);
+  // Moving a unit away from "commercial" clears its commercial use on its own.
+  if (changes.unitType && changes.unitType !== "commercial" && changes.commercialUse === undefined) changes.commercialUse = null;
+  assertUnitFitsProperty(
+    unit.property,
+    { unitType: changes.unitType ?? unit.unitType, commercialUse: changes.commercialUse !== undefined ? changes.commercialUse : unit.commercialUse },
+    await countOtherUnits(unit.propertyId, unit.id)
+  );
 
   const updated = await prisma.unit.update({ where: { id: unit.id }, data: toUnitData(changes), include: { files: true } });
   await writeAudit({ request, actorId: user.id, action: "unit.update", entity: "Unit", entityId: unit.id, after: changes });

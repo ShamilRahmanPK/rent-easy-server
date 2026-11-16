@@ -17,6 +17,7 @@ import propertiesRouter from "./modules/properties/properties.routes.js";
 import publicRouter from "./modules/public/public.routes.js";
 import settingsRouter from "./modules/settings/settings.routes.js";
 import tenanciesRouter from "./modules/tenancies/tenancies.routes.js";
+import transfersRouter from "./modules/transfers/transfers.routes.js";
 import unitsRouter from "./modules/units/units.routes.js";
 import usersRouter from "./modules/users/users.routes.js";
 
@@ -84,6 +85,7 @@ app.use("/api/settings", settingsRouter);
 app.use("/api/audit-logs", auditRouter);
 app.use("/api", unitsRouter);
 app.use("/api", tenanciesRouter);
+app.use("/api", transfersRouter);
 
 // The website itself. In production one Node app serves both the API and the React pages,
 // which is what hosts that run a single app per domain need.

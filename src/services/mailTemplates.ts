@@ -176,6 +176,16 @@ export const TEMPLATES: Record<string, TemplateDefinition> = {
       paragraph("A RentEasy account was created for you by our team, so you can follow your rental and send requests online. Set your password to sign in. This link works for 72 hours.") +
       button("Set your password", "{{link}}"),
   },
+  transfer_update: {
+    essential: true,
+    placeholders: ["name", "headline", "details", "link"],
+    subject: "{{headline}}",
+    body:
+      paragraph("Hello {{name}},") +
+      paragraph("{{details}}") +
+      button("Open the transfer", "{{link}}") +
+      paragraph("If this is not what you expected, open the transfer and say so, or contact us."),
+  },
   test_email: {
     essential: true,
     placeholders: [],

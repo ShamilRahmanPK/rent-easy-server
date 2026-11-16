@@ -13,9 +13,16 @@ filesRouter.use(requireAuth);
 async function loadAccessibleFile(user: AuthUser, fileId: string) {
   const asset = await prisma.fileAsset.findUnique({
     where: { id: fileId },
-    include: { property: { select: { ownerId: true, submittedAt: true, approvalStatus: true, listingStatus: true } }, unit: { select: { property: { select: { ownerId: true, approvalStatus: true, listingStatus: true } } } } },
+    include: { transfer: { select: { fromOwnerId: true, toUserId: true, initiatedById: true } }, property: { select: { ownerId: true, submittedAt: true, approvalStatus: true, listingStatus: true } }, unit: { select: { property: { select: { ownerId: true, approvalStatus: true, listingStatus: true } } } } },
   });
   if (!asset) throw notFound("File not found");
+
+  // Proof for an ownership transfer is visible to the people in the transfer and to staff.
+  if (asset.transfer) {
+    const party = [asset.transfer.fromOwnerId, asset.transfer.toUserId, asset.transfer.initiatedById].includes(user.id);
+    if (!isStaff(user) && !party) throw notFound("File not found");
+    return asset;
+  }
 
   const ownerId = asset.property?.ownerId ?? asset.unit?.property.ownerId ?? asset.userId;
   if (!isStaff(user) && ownerId !== user.id) throw notFound("File not found");
@@ -46,6 +53,7 @@ filesRouter.delete("/:id", async (request, response) => {
   const user = currentUser(request);
   const asset = await loadAccessibleFile(user, routeParam(request, "id"));
   if (asset.kind === "avatar" || asset.kind === "id_document") throw badRequest("Upload a new file to replace this one");
+  if (asset.kind === "transfer_document") throw badRequest("Proof for an ownership transfer cannot be deleted");
 
   const siblingScope = asset.propertyId ? { propertyId: asset.propertyId } : { unitId: asset.unitId };
   const siblings = await prisma.fileAsset.count({ where: { ...siblingScope, kind: asset.kind, id: { not: asset.id } } });

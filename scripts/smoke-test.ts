@@ -78,6 +78,180 @@ async function completeIdentity(client: Client) {
   return { profile, upload };
 }
 
+// Property kinds (house, flat, building), rooms, bulk units, the rental-type filter and ownership transfers.
+async function structureChecks(admin: Client, staff: Client) {
+  const house = { name: "Smoke House", propertyType: "house", kind: "house", rentMode: "whole", streetAddress: "1 Test Street", city: "Quezon City", province: "Metro Manila", country: "Philippines" };
+  const aUnit = (unitNumber: string, extra: Record<string, unknown> = {}) => ({ unitNumber, unitType: "one_bedroom", bedrooms: 1, bathrooms: 1, floorArea: 30, furnishing: "Unfurnished", monthlyRent: 15000, ...extra });
+  const studio = { unitType: "studio", bedrooms: 0, bathrooms: 1, floorArea: 22, furnishing: "Unfurnished", monthlyRent: 12000 };
+  const listed = async (propertyId: string) => prisma.property.update({ where: { id: propertyId }, data: { approvalStatus: "Approved", listingStatus: "Listed" } });
+
+  const kinds = await registerVerified("kinds");
+  await completeIdentity(kinds.client);
+  const c = kinds.client;
+
+  // ── Houses, flats and buildings
+  const h = await c.post("/api/properties", { ...house, unit: aUnit("House", { unitType: "house", bedrooms: 3 }) });
+  check("kinds: a house is created with its one home", h.status === 201 && h.body.kind === "house" && h.body.rentMode === "whole" && h.body.units?.length === 1, h.body);
+  check("kinds: a house rented as a whole cannot get a second listing (409)", (await c.post(`/api/properties/${h.body.id}/units`, aUnit("Annex"))).status === 409);
+  check("kinds: a flat must name its building (400)", (await c.post("/api/properties", { ...house, propertyType: "condominium", kind: "flat" })).status === 400);
+  check("kinds: a building cannot be rented room by room (400)", (await c.post("/api/properties", { ...house, propertyType: "apartment_building", kind: "building", rentMode: "by_room" })).status === 400);
+  check("kinds: a commercial property is a building (400 as a flat)", (await c.post("/api/properties", { ...house, propertyType: "commercial", kind: "flat", buildingName: "X" })).status === 400);
+  check("kinds: a house must be a house or townhouse (400)", (await c.post("/api/properties", { ...house, propertyType: "condominium" })).status === 400);
+
+  const flat = await c.post("/api/properties", { ...house, name: "Smoke Flat 12A", propertyType: "condominium", kind: "flat", rentMode: "by_room", buildingName: "Smoke Tower", associationDues: 3500 });
+  check("kinds: a flat rented room by room keeps its building name and dues", flat.status === 201 && flat.body.buildingName === "Smoke Tower" && flat.body.associationDues === 3500 && flat.body.rentMode === "by_room", flat.body);
+  check("rooms: the flat itself cannot be listed when it is rented by room (422)", (await c.post(`/api/properties/${flat.body.id}/units`, aUnit("12A"))).status === 422);
+  const room1 = await c.post(`/api/properties/${flat.body.id}/units`, aUnit("Room 1", { unitType: "room", bedrooms: 1, monthlyRent: 9000 }));
+  const bed = await c.post(`/api/properties/${flat.body.id}/units`, aUnit("Bed A", { unitType: "bedspace", bedrooms: 0, monthlyRent: 4500 }));
+  check("rooms: a room and a bedspace can be listed in the flat", room1.status === 201 && bed.status === 201 && bed.body.unitType === "bedspace", [room1.body, bed.body]);
+  check("rooms: switching to whole while rooms exist is refused (409)", (await c.patch(`/api/properties/${flat.body.id}`, { rentMode: "whole" })).status === 409);
+  check("rooms: a unit type that does not fit is refused on edit (422)", (await c.patch(`/api/units/${room1.body.id}`, { unitType: "commercial", commercialUse: "retail" })).status === 422);
+
+  const building = await c.post("/api/properties", { ...house, name: "Smoke Building", propertyType: "apartment_building", kind: "building", rentMode: "whole" });
+  const bulk = await c.post(`/api/properties/${building.body.id}/units/bulk`, { fromFloor: 1, toFloor: 3, perFloor: 2, template: studio });
+  check("bulk: floors 1 to 3 with 2 units each gives 6 numbered units", bulk.status === 201 && bulk.body.length === 6 && bulk.body.map((u: any) => u.unitNumber).join() === "101,102,201,202,301,302", bulk.body);
+  check("bulk: the floor is set on each unit", bulk.body?.find((u: any) => u.unitNumber === "201")?.floor === 2);
+  check("bulk: repeating the same numbers is refused (409)", (await c.post(`/api/properties/${building.body.id}/units/bulk`, { fromFloor: 3, toFloor: 4, perFloor: 1, template: studio })).status === 409);
+  check("bulk: too many units at once is refused (422)", (await c.post(`/api/properties/${building.body.id}/units/bulk`, { fromFloor: 1, toFloor: 100, perFloor: 10, prefix: "Z", template: studio })).status === 422);
+  check("bulk: only for whole buildings (409 on a house)", (await c.post(`/api/properties/${h.body.id}/units/bulk`, { fromFloor: 1, toFloor: 1, perFloor: 1, template: studio })).status === 409);
+  check("commercial: a shop needs its use (422)", (await c.post(`/api/properties/${building.body.id}/units`, aUnit("Shop 1", { unitType: "commercial", bedrooms: 0 }))).status === 422);
+  const shop = await c.post(`/api/properties/${building.body.id}/units`, aUnit("Shop 1", { unitType: "commercial", commercialUse: "retail", bedrooms: 0, monthlyRent: 40000 }));
+  check("commercial: a shop with its use is listed", shop.status === 201 && shop.body.commercialUse === "retail", shop.body);
+  check("commercial: a flat cannot hold a commercial unit (422)", (await c.post(`/api/properties/${flat.body.id}/units`, aUnit("Shop", { unitType: "commercial", commercialUse: "retail" }))).status === 422);
+  check("kinds: the kind cannot change once there are units (409)", (await c.patch(`/api/properties/${building.body.id}`, { kind: "house", propertyType: "house" })).status === 409);
+
+  // ── The renter's "kind of place" filter
+  for (const id of [h.body.id, flat.body.id, building.body.id]) await listed(id);
+  await prisma.userRole.create({ data: { userId: kinds.id, role: "owner" } }); // what an approval through the review desk would have granted
+  const idsFor = async (type: string) => ((await new Client().get(`/api/public/listings?rentalType=${type}&pageSize=50`)).body?.items ?? []).map((item: any) => item.id);
+  const rooms = await idsFor("room"), beds = await idsFor("bedspace"), shops = await idsFor("commercial"), wholes = await idsFor("whole_home"), flats = await idsFor("flat");
+  check("filter: room finds the room and not the bedspace", rooms.includes(room1.body.id) && !rooms.includes(bed.body.id), rooms);
+  check("filter: bedspace finds the bedspace", beds.includes(bed.body.id) && !beds.includes(room1.body.id));
+  check("filter: commercial finds the shop only", shops.includes(shop.body.id) && !shops.includes(bulk.body[0].id));
+  check("filter: whole home finds the house", wholes.includes(h.body.units[0].id) && !wholes.includes(room1.body.id));
+  check("filter: flat finds studios and bedroom units", flats.includes(bulk.body[0].id) && !flats.includes(shop.body.id));
+  const combined = await idsFor("room,commercial");
+  check("filter: several types can be combined", combined.includes(shop.body.id) && combined.includes(room1.body.id));
+  check("filter: unknown type is refused (400)", (await new Client().get("/api/public/listings?rentalType=castle")).status === 400);
+  const card = (await new Client().get(`/api/public/listings/${shop.body.id}`)).body;
+  check("public detail: carries the property kind and the commercial use", card?.property?.kind === "building" && card?.unit?.commercialUse === "retail", card?.property?.kind);
+
+  // ── Ownership transfer
+  const owner = await registerVerified("seller"); await completeIdentity(owner.client);
+  const buyer = await registerVerified("buyer"); await completeIdentity(buyer.client);
+  const claimant = await registerVerified("claimant"); await completeIdentity(claimant.client);
+  const noId = await registerVerified("noid");
+  const proof = async (client: Client, transferId: string) => client.call("POST", `/api/transfers/${transferId}/documents`, undefined, await fileForm("documents", [{ name: "deed-of-sale.pdf", data: pdf(), type: "application/pdf" }]));
+  const sellerHouse = await owner.client.post("/api/properties", { ...house, name: "Smoke Transfer House", unit: aUnit("House", { unitType: "house", bedrooms: 2 }) });
+  const pid = sellerHouse.body.id as string;
+  await prisma.userRole.create({ data: { userId: owner.id, role: "owner" } });
+  check("transfer: a property that is not approved cannot be handed over (409)", (await owner.client.post(`/api/properties/${pid}/transfers`, { toEmail: buyer.email })).status === 409);
+  await listed(pid);
+
+  check("transfer: only the owner can hand a property over (404)", (await buyer.client.post(`/api/properties/${pid}/transfers`, { toEmail: claimant.email })).status === 404);
+  check("transfer: handing over to nobody is refused (404)", (await owner.client.post(`/api/properties/${pid}/transfers`, { toEmail: `nobody-${TAG}@example.test` })).status === 404);
+  check("transfer: handing over to yourself is refused (400)", (await owner.client.post(`/api/properties/${pid}/transfers`, { toEmail: owner.email })).status === 400);
+  check("transfer: the new owner needs their ID on file (422)", (await owner.client.post(`/api/properties/${pid}/transfers`, { toEmail: noId.email })).status === 422);
+
+  const handover = await owner.client.post(`/api/properties/${pid}/transfers`, { toEmail: buyer.email, message: "Sold to you" });
+  const tid = handover.body?.id as string;
+  check("transfer: handover created and waiting for the new owner", handover.status === 201 && handover.body.status === "AwaitingResponse" && handover.body.kind === "handover", handover.body);
+  check("transfer: the new owner is told", (await buyer.client.get("/api/notifications?pageSize=50")).body?.items?.some((item: any) => item.type === "transfer.update"));
+  check("transfer: a second open transfer on the property is refused (409)", (await owner.client.post(`/api/properties/${pid}/transfers`, { toEmail: claimant.email })).status === 409);
+  check("transfer: a claim on a property with an open transfer is refused (409)", (await claimant.client.post(`/api/properties/${pid}/claims`, { message: "This is my property, I bought it", acceptsTenancies: true })).status === 409);
+  check("transfer: strangers cannot see it (404)", (await claimant.client.get(`/api/transfers/${tid}`)).status === 404);
+  check("transfer: the new owner sees it with the actions they can take", (await buyer.client.get(`/api/transfers/${tid}`)).body?.actions?.includes("respond"));
+  check("transfer: accepting needs the tenancies confirmation (422)", (await buyer.client.post(`/api/transfers/${tid}/respond`, { action: "accept" })).status === 422);
+  check("transfer: accepting needs proof first (409)", (await buyer.client.post(`/api/transfers/${tid}/respond`, { action: "accept", acceptsTenancies: true })).status === 409);
+  check("transfer: the owner cannot answer their own handover (403)", (await owner.client.post(`/api/transfers/${tid}/respond`, { action: "accept", acceptsTenancies: true })).status === 403);
+  check("transfer: only the person who started it adds proof (403)", (await proof(buyer.client, tid)).status === 403);
+  const uploaded = await proof(owner.client, tid);
+  check("transfer: the owner uploads proof", uploaded.status === 201 && uploaded.body.length === 1, uploaded.body);
+  const docId = uploaded.body?.[0]?.id as string;
+  check("transfer: proof is visible to the parties, not to strangers", (await buyer.client.get(`/api/files/${docId}/download`)).status === 200 && (await claimant.client.get(`/api/files/${docId}/download`)).status === 404);
+  check("transfer: proof cannot be deleted (400)", (await owner.client.delete(`/api/files/${docId}`)).status === 400);
+  check("transfer: it is not ready for review before the answer (409)", (await staff.post(`/api/transfers/${tid}/review`, { action: "approve" })).status === 409);
+
+  const accepted = await buyer.client.post(`/api/transfers/${tid}/respond`, { action: "accept", acceptsTenancies: true });
+  check("transfer: the new owner accepts and it goes to review", accepted.status === 200 && accepted.body.status === "InReview" && accepted.body.acceptsTenancies === true, accepted.body);
+  check("transfer: admins are asked to review", (await staff.get("/api/notifications?pageSize=100")).body?.items?.some((item: any) => item.type === "transfer.review"));
+  check("transfer: it appears in the review queue", (await staff.get("/api/transfers?queue=review&pageSize=100")).body?.items?.some((item: any) => item.id === tid));
+  check("transfer: a party cannot review it (403)", (await owner.client.post(`/api/transfers/${tid}/review`, { action: "approve" })).status === 403);
+  check("transfer: rejecting needs a reason (400)", (await staff.post(`/api/transfers/${tid}/review`, { action: "reject", note: "no" })).status === 400);
+  const approvedTransfer = await staff.post(`/api/transfers/${tid}/review`, { action: "approve", note: "Documents are in order" });
+  check("transfer: an admin approves a house, and it goes on hold", approvedTransfer.status === 200 && approvedTransfer.body.status === "OnHold" && approvedTransfer.body.effectiveAt, approvedTransfer.body);
+  check("transfer: nothing changes during the hold", (await owner.client.get(`/api/properties/${pid}`)).status === 200 && (await buyer.client.get(`/api/properties/${pid}`)).status === 404);
+  check("transfer: an admin cannot complete it early (403)", (await staff.post(`/api/transfers/${tid}/complete`)).status === 403);
+  const objected = await owner.client.post(`/api/transfers/${tid}/object`, { note: "I changed my mind about the price" });
+  check("transfer: the current owner can object during the hold, and it returns to review", objected.status === 200 && objected.body.status === "InReview" && objected.body.effectiveAt === null && objected.body.objectionNote.includes("price"), objected.body);
+  const approvedAgain = await staff.post(`/api/transfers/${tid}/review`, { action: "approve" });
+  check("transfer: approved again after the objection", approvedAgain.status === 200 && approvedAgain.body.status === "OnHold", approvedAgain.body);
+
+  const completed = await admin.post(`/api/transfers/${tid}/complete`);
+  check("transfer: a super admin completes it", completed.status === 200 && completed.body.status === "Completed" && completed.body.completedAt, completed.body);
+  check("transfer: the property now belongs to the buyer", (await buyer.client.get(`/api/properties/${pid}`)).status === 200 && (await owner.client.get(`/api/properties/${pid}`)).status === 404);
+  const buyerRoles = (await buyer.client.get("/api/auth/me")).body?.roles ?? [];
+  const sellerRoles = (await owner.client.get("/api/auth/me")).body?.roles ?? [];
+  check("transfer: the buyer becomes an owner and the seller, owning nothing else, stops being one", buyerRoles.includes("owner") && !sellerRoles.includes("owner"), { buyerRoles, sellerRoles });
+  const history = await buyer.client.get(`/api/properties/${pid}/ownership-history`);
+  check("transfer: the history records the change", history.status === 200 && history.body.length === 1 && history.body[0].to.email === buyer.email && history.body[0].from.email === owner.email, history.body);
+  check("transfer: the home stays on the public site", (await new Client().get(`/api/public/listings/${sellerHouse.body.units[0].id}`)).status === 200);
+  check("transfer: both sides were told it is done", (await owner.client.get("/api/notifications?pageSize=100")).body?.items?.some((item: any) => item.title === "Ownership transferred") && (await buyer.client.get("/api/notifications?pageSize=100")).body?.items?.some((item: any) => item.title === "You are now the owner"));
+  check("transfer: a finished transfer cannot be cancelled (409)", (await owner.client.post(`/api/transfers/${tid}/cancel`)).status === 409);
+
+  // ── A claim
+  check("claim: the owner cannot claim their own property (400)", (await buyer.client.post(`/api/properties/${pid}/claims`, { message: "This is mine, really", acceptsTenancies: true })).status === 400);
+  check("claim: a reason is needed (400)", (await claimant.client.post(`/api/properties/${pid}/claims`, { message: "mine", acceptsTenancies: true })).status === 400);
+  check("claim: the tenancies must be accepted (400)", (await claimant.client.post(`/api/properties/${pid}/claims`, { message: "I bought this from the previous owner" })).status === 400);
+  check("claim: needs an ID on file (422)", (await noId.client.post(`/api/properties/${pid}/claims`, { message: "I bought this from the previous owner", acceptsTenancies: true })).status === 422);
+  const claim = await claimant.client.post(`/api/properties/${pid}/claims`, { message: "I bought this from the previous owner", acceptsTenancies: true });
+  const cid = claim.body?.id as string;
+  check("claim: created with a deadline for the owner to answer", claim.status === 201 && claim.body.kind === "claim" && claim.body.responseDeadline && claim.body.status === "AwaitingResponse", claim.body);
+  check("claim: the current owner is told", (await buyer.client.get("/api/notifications?pageSize=100")).body?.items?.some((item: any) => item.title === "Someone claims your property"));
+  check("claim: only the current owner can answer it (403 for the claimant)", (await claimant.client.post(`/api/transfers/${cid}/respond`, { action: "accept" })).status === 403);
+  const declined = await buyer.client.post(`/api/transfers/${cid}/respond`, { action: "decline", note: "Not true" });
+  check("claim: the owner declines it", declined.status === 200 && declined.body.status === "Declined", declined.body);
+
+  const claim2 = await claimant.client.post(`/api/properties/${pid}/claims`, { message: "I have the title in my name now", acceptsTenancies: true });
+  const cid2 = claim2.body?.id as string;
+  check("claim: a new claim can follow a declined one", claim2.status === 201, claim2.body);
+  check("claim: an admin cannot decide before the deadline (409)", (await staff.post(`/api/transfers/${cid2}/review`, { action: "approve" })).status === 409);
+  await prisma.ownershipTransfer.update({ where: { id: cid2 }, data: { responseDeadline: new Date(Date.now() - 60_000) } });
+  check("claim: after the deadline it shows as overdue to admins", (await staff.get("/api/transfers?queue=review&pageSize=100")).body?.items?.find((item: any) => item.id === cid2)?.overdue === true);
+  check("claim: an admin still needs proof to decide (409)", (await staff.post(`/api/transfers/${cid2}/review`, { action: "approve" })).status === 409);
+  check("claim: the claimant adds proof", (await proof(claimant.client, cid2)).status === 201);
+  const overdueApproved = await staff.post(`/api/transfers/${cid2}/review`, { action: "approve" });
+  check("claim: an admin approves an unanswered claim with proof", overdueApproved.status === 200 && overdueApproved.body.status === "OnHold", overdueApproved.body);
+  check("claim: an approved claim on hold cannot be reviewed again (409)", (await staff.post(`/api/transfers/${cid2}/review`, { action: "reject", note: "Title is not in the claimant's name" })).status === 409);
+  check("claim: the claimant can cancel their own claim", (await claimant.client.post(`/api/transfers/${cid2}/cancel`)).body?.status === "Cancelled");
+
+  // ── A whole building needs a super admin
+  const bClaim = await claimant.client.post(`/api/properties/${building.body.id}/claims`, { message: "I bought the whole building", acceptsTenancies: true });
+  const bid = bClaim.body?.id as string;
+  check("building: a claim on a whole building is created", bClaim.status === 201 && bClaim.body.requiresSuperAdmin === true, bClaim.body);
+  await proof(claimant.client, bid);
+  check("building: the owner accepts", (await kinds.client.post(`/api/transfers/${bid}/respond`, { action: "accept" })).status === 200);
+  check("building: an admin cannot approve it (403)", (await staff.post(`/api/transfers/${bid}/review`, { action: "approve" })).status === 403);
+  check("building: an admin's actions do not include approve, a super admin's do", !(await staff.get(`/api/transfers/${bid}`)).body?.actions?.includes("approve") && (await admin.get(`/api/transfers/${bid}`)).body?.actions?.includes("approve"));
+  check("building: a super admin approves it", (await admin.post(`/api/transfers/${bid}/review`, { action: "approve" })).body?.status === "OnHold");
+  await prisma.ownershipTransfer.update({ where: { id: bid }, data: { effectiveAt: new Date(Date.now() - 1000) } });
+  const { completeDueTransfers } = await import("../src/services/transfers.js");
+  check("building: the job completes it once the hold has ended", (await completeDueTransfers()) >= 1);
+  const buildingNow = await claimant.client.get(`/api/properties/${building.body.id}`);
+  check("building: the claimant now owns the building and its units", buildingNow.body?.units?.length === 7, buildingNow.body?.units?.length);
+  const roleNow = (await kinds.client.get("/api/auth/me")).body?.roles ?? [];
+  check("building: the previous owner keeps the owner role while they still own other properties", roleNow.includes("owner"), roleNow);
+
+  // ── Cancel frees the property
+  const handover2 = await buyer.client.post(`/api/properties/${pid}/transfers`, { toEmail: claimant.email });
+  check("cancel: the person who started it can cancel", (await buyer.client.post(`/api/transfers/${handover2.body.id}/cancel`)).body?.status === "Cancelled");
+  const handover3 = await buyer.client.post(`/api/properties/${pid}/transfers`, { toEmail: claimant.email });
+  check("cancel: the property can be transferred again afterwards", handover3.status === 201);
+  check("cancel: the new owner can decline instead", (await claimant.client.post(`/api/transfers/${handover3.body.id}/respond`, { action: "decline" })).body?.status === "Declined");
+  const mine = await buyer.client.get("/api/transfers?pageSize=50");
+  check("transfers: people see only their own", mine.body?.total >= 3 && mine.body.items.every((item: any) => [item.fromOwner.email, item.toUser.email, item.initiatedBy.email].includes(buyer.email)), mine.body?.total);
+}
+
 async function run() {
   console.log(`\nSmoke test against ${BASE}  (tag ${TAG})\n`);
 
@@ -284,7 +458,7 @@ async function run() {
   check("tenancy: tenant cannot end it (403)", (await tenant.client.post(`/api/tenancies/${tenancyId}/end`, {})).status === 403);
   check("delete: cannot remove a unit with tenancy history (409)", (await owner.delete(`/api/units/${unitId}`)).status === 409);
   check("archive: cannot archive a property with an active tenancy (409)", (await admin.delete(`/api/properties/${propertyId}`)).status === 409);
-  check("roles: cannot remove tenant role during an active tenancy (409)", (await admin.delete(`/api/users/${tenant.id}/roles/tenant`)).status === 409);
+  check("roles: owner and tenant cannot be removed by hand (400)", (await admin.delete(`/api/users/${tenant.id}/roles/tenant`)).status === 400);
 
   const ended = await admin.post(`/api/tenancies/${tenancyId}/end`, { endDate: "2027-01-31" });
   check("tenancy: ended", ended.status === 200 && ended.body.status === "Ended" && ended.body.endDate === "2027-01-31", ended.body);
@@ -301,14 +475,14 @@ async function run() {
   check("staff: invited admin sets a password", (await staff.post("/api/auth/reset-password", { token: inviteToken, password: PASSWORD })).status === 200);
   check("staff: invited admin can log in", (await staff.post("/api/auth/login", { email: staffEmail, password: PASSWORD })).status === 200);
 
-  check("admin: can add the tenant role", (await staff.post(`/api/users/${tenant.id}/roles`, { role: "tenant" })).status === 201);
-  check("admin: cannot grant owner (403)", (await staff.post(`/api/users/${tenant.id}/roles`, { role: "owner" })).status === 403);
+  check("admin: cannot set the tenant role by hand (400)", (await staff.post(`/api/users/${tenant.id}/roles`, { role: "tenant" })).status === 400);
+  check("super admin: cannot set the owner role by hand (400)", (await admin.post(`/api/users/${tenant.id}/roles`, { role: "owner" })).status === 400);
   check("admin: cannot grant admin (403)", (await staff.post(`/api/users/${tenant.id}/roles`, { role: "admin" })).status === 403);
   check("admin: cannot remove the base user role (400)", (await admin.delete(`/api/users/${tenant.id}/roles/user`)).status === 400);
   const superId = adminLogin.body.id as string;
   check("admin: cannot touch a super admin (403)", (await staff.patch(`/api/users/${superId}/status`, { status: "Suspended" })).status === 403);
   check("admin: cannot change their own account (403)", (await admin.patch(`/api/users/${superId}/status`, { status: "Suspended" })).status === 403);
-  check("admin: removes the tenant role again", (await staff.delete(`/api/users/${tenant.id}/roles/tenant`)).status === 200);
+  check("admin: cannot remove roles either (400)", (await staff.delete(`/api/users/${tenant.id}/roles/tenant`)).status === 400);
   check("users: list needs staff (403 for owner)", (await owner.get("/api/users")).status === 403);
   const search = await staff.get(`/api/users?q=${TAG}&pageSize=50`);
   check("users: staff can search by text", search.body?.items?.length >= 3 && !("idNumber" in search.body.items[0]), search.body?.total);
@@ -408,6 +582,8 @@ async function run() {
   check("audit: property history is recorded", ["property.create", "property.submit", "property.reject", "property.approve"].every((action) => actions.has(action)), [...actions]);
   check("audit: owner cannot read the log (403)", (await owner.get("/api/audit-logs")).status === 403);
 
+  await structureChecks(admin, staff);
+
   // ── Email queue
   const tagMails = () => prisma.mailJob.findMany({ where: { toEmail: { contains: TAG } } });
   const total = (await tagMails()).length;
@@ -431,6 +607,11 @@ async function cleanup() {
   const properties = await prisma.property.findMany({ where: { ownerId: { in: ids } }, select: { id: true, units: { select: { id: true } } } });
   await prisma.rentRequest.deleteMany({ where: { OR: [{ userId: { in: ids } }, { unit: { propertyId: { in: properties.map((p) => p.id) } } }] } });
   await prisma.tenancy.deleteMany({ where: { OR: [{ tenantId: { in: ids } }, { createdById: { in: ids } }, { unit: { propertyId: { in: properties.map((p) => p.id) } } }] } });
+  const transferIds = (await prisma.ownershipTransfer.findMany({ where: { OR: [{ initiatedById: { in: ids } }, { propertyId: { in: properties.map((p) => p.id) } }] }, select: { id: true } })).map((t) => t.id);
+  await prisma.ownershipHistory.deleteMany({ where: { OR: [{ propertyId: { in: properties.map((p) => p.id) } }, { toUserId: { in: ids } }] } });
+  await prisma.fileAsset.deleteMany({ where: { transferId: { in: transferIds } } });
+  await prisma.ownershipTransfer.deleteMany({ where: { id: { in: transferIds } } });
+  for (const id of transferIds) await fs.rm(path.join(env.uploadRoot, "private", "transfers", id), { recursive: true, force: true });
   await prisma.property.deleteMany({ where: { id: { in: properties.map((p) => p.id) } } });
   await prisma.announcement.deleteMany({ where: { title: { contains: TAG } } });
   await prisma.mailJob.deleteMany({ where: { OR: [{ toEmail: { contains: TAG } }, { toEmail: "someone@example.test" }, { toEmail: "ops@example.test" }] } });

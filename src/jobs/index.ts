@@ -1,5 +1,6 @@
 import { prisma } from "../lib/prisma.js";
 import { processMailQueue } from "../services/mailer.js";
+import { completeDueTransfers } from "../services/transfers.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -26,6 +27,8 @@ function safely(name: string, task: () => Promise<unknown>) {
 export function startJobs(): () => void {
   const timers = [
     setInterval(safely("mail queue", () => processMailQueue()), 10_000),
+    // Ownership transfers whose hold has ended become final.
+    setInterval(safely("transfers", () => completeDueTransfers()), 60_000),
     setInterval(safely("cleanup", cleanup), 6 * 60 * 60 * 1000),
     setTimeout(safely("cleanup", cleanup), 60_000),
   ];

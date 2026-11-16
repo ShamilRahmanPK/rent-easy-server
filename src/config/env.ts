@@ -18,6 +18,9 @@ const environmentSchema = z.object({
   // Extra web addresses the page may load maps or images from, comma-separated (for example a paid map provider).
   CSP_EXTRA_ORIGINS: z.string().optional(),
   SETTINGS_ENCRYPTION_KEY: z.string().optional(),
+  // Ownership transfers: days the current owner has to answer a claim, and days an approved transfer waits before it takes effect.
+  TRANSFER_RESPONSE_DAYS: z.coerce.number().min(0).max(90).default(14),
+  TRANSFER_HOLD_DAYS: z.coerce.number().min(0).max(60).default(7),
   AUTH_RATE_LIMIT: z.coerce.number().int().positive().default(30),
   UPLOAD_RATE_LIMIT: z.coerce.number().int().positive().default(30),
   PUBLIC_RATE_LIMIT: z.coerce.number().int().positive().default(120),

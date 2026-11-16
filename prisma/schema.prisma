@@ -65,6 +65,43 @@ enum UnitType {
   three_bedroom
   house
   room
+  bedspace
+  commercial
+}
+
+// What an owner lists: a house, one flat inside someone else's building, or a whole building with many units.
+enum PropertyKind {
+  house
+  flat
+  building
+}
+
+// Houses and flats are rented either as one piece or room by room, never both at once.
+enum RentMode {
+  whole
+  by_room
+}
+
+enum CommercialUse {
+  retail
+  office
+  warehouse
+  other
+}
+
+enum TransferKind {
+  handover
+  claim
+}
+
+enum TransferStatus {
+  AwaitingResponse
+  InReview
+  OnHold
+  Completed
+  Declined
+  Rejected
+  Cancelled
 }
 
 enum Furnishing {
@@ -91,6 +128,7 @@ enum FileKind {
   ownership_document
   avatar
   id_document
+  transfer_document
 }
 
 enum TenancyStatus {
@@ -158,6 +196,12 @@ model User {
   files               FileAsset[]
   auditLogs           AuditLog[]
   announcements       Announcement[]
+  transfersStarted    OwnershipTransfer[] @relation("TransferInitiator")
+  transfersAsOwner    OwnershipTransfer[] @relation("TransferFrom")
+  transfersAsNewOwner OwnershipTransfer[] @relation("TransferTo")
+  transfersReviewed   OwnershipTransfer[] @relation("TransferReviewer")
+  historyFrom         OwnershipHistory[]  @relation("HistoryFrom")
+  historyTo           OwnershipHistory[]  @relation("HistoryTo")
 }
 
 model UserRole {
@@ -214,6 +258,11 @@ model Property {
   yearBuilt       Int?
   totalFloors     Int?
   parkingSlots    Int?
+  kind            PropertyKind   @default(building)
+  rentMode        RentMode       @default(whole)
+  buildingName    String?
+  associationDues Decimal?       @db.Decimal(12, 2)
+  lotArea         Decimal?       @db.Decimal(10, 2)
   amenities       String   @default("") @db.VarChar(600)
   ownerId         String
   owner           User           @relation("PropertyOwner", fields: [ownerId], references: [id])
@@ -229,6 +278,8 @@ model Property {
 
   units Unit[]
   files FileAsset[]
+  transfers OwnershipTransfer[]
+  ownershipHistory OwnershipHistory[]
 
   @@index([ownerId])
   @@index([approvalStatus, submittedAt])
@@ -256,6 +307,7 @@ model Unit {
   petsAllowed        Boolean    @default(false)
   smokingAllowed     Boolean    @default(false)
   features           String     @default("") @db.VarChar(600)
+  commercialUse      CommercialUse?
   description        String? @db.Text
   status             UnitStatus @default(Vacant)
   createdAt          DateTime   @default(now())
@@ -286,8 +338,11 @@ model FileAsset {
   unit         Unit?     @relation(fields: [unitId], references: [id], onDelete: Cascade)
   userId       String?
   user         User?     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  transferId   String?
+  transfer     OwnershipTransfer? @relation(fields: [transferId], references: [id], onDelete: Cascade)
   createdAt    DateTime  @default(now())
 
+  @@index([transferId])
   @@index([propertyId, kind])
   @@index([unitId, kind])
   @@index([userId, kind])
@@ -382,6 +437,63 @@ model EmailTemplate {
   subject   String @db.VarChar(255)
   bodyHtml  String @db.LongText
   updatedAt DateTime @updatedAt
+}
+
+// ───────────────────────── Ownership transfers ─────────────────────────
+
+// A handover (the owner gives the property to someone) or a claim (someone applies to take it over).
+// Only one transfer can be open per property; the database enforces it with a generated column (see the migration).
+model OwnershipTransfer {
+  id               String         @id @default(cuid())
+  propertyId       String
+  property         Property       @relation(fields: [propertyId], references: [id])
+  kind             TransferKind
+  status           TransferStatus @default(AwaitingResponse)
+  initiatedById    String
+  initiatedBy      User           @relation("TransferInitiator", fields: [initiatedById], references: [id])
+  fromOwnerId      String
+  fromOwner        User           @relation("TransferFrom", fields: [fromOwnerId], references: [id])
+  toUserId         String
+  toUser           User           @relation("TransferTo", fields: [toUserId], references: [id])
+  message          String?        @db.Text
+  acceptsTenancies Boolean        @default(false)
+  responseNote     String?        @db.Text
+  respondedAt      DateTime?
+  responseDeadline DateTime?
+  reviewedById     String?
+  reviewedBy       User?          @relation("TransferReviewer", fields: [reviewedById], references: [id])
+  reviewedAt       DateTime?
+  decisionNote     String?        @db.Text
+  objectionNote    String?        @db.Text
+  effectiveAt      DateTime?
+  completedAt      DateTime?
+  createdAt        DateTime       @default(now())
+  updatedAt        DateTime       @updatedAt
+
+  files   FileAsset[]
+  history OwnershipHistory[]
+
+  @@index([propertyId, status])
+  @@index([status, effectiveAt])
+  @@index([fromOwnerId])
+  @@index([toUserId])
+}
+
+// Who owned a property and when it changed hands. Kept for good.
+model OwnershipHistory {
+  id          String             @id @default(cuid())
+  propertyId  String
+  property    Property           @relation(fields: [propertyId], references: [id])
+  fromUserId  String?
+  fromUser    User?              @relation("HistoryFrom", fields: [fromUserId], references: [id])
+  toUserId    String
+  toUser      User               @relation("HistoryTo", fields: [toUserId], references: [id])
+  transferId  String?
+  transfer    OwnershipTransfer? @relation(fields: [transferId], references: [id])
+  effectiveAt DateTime
+  createdAt   DateTime           @default(now())
+
+  @@index([propertyId, effectiveAt])
 }
 
 // ───────────────────────── System ─────────────────────────
