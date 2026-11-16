@@ -9,6 +9,7 @@ import { packList } from "../src/lib/listColumn.js";
 // rent requests in every state, tenancies, notifications, announcements, email log and history.
 //
 //   Add:     DATABASE_URL=... SEED_SUPER_ADMIN_EMAIL=... SEED_SUPER_ADMIN_PASSWORD=... DEMO_SITE_URL=https://renteasy.ph npm run seed:demo
+//   Resume:  "-- --photos-only" adds only the missing pictures and files (it waits out the site's upload limit by itself)
 //   Remove:  the same variables and "-- --remove" (deletes only accounts at @demo.renteasy.ph and what belongs to them)
 //
 // Photos are uploaded through the running website (DEMO_SITE_URL), because the website keeps its pictures on its own disk.
@@ -249,14 +250,100 @@ async function removeDemo() {
   console.log(`Removed ${ids.length} demo accounts and ${propertyIds.length} properties. Photo files stay on the website's disk (they are small).`);
 }
 
+const PDF = Buffer.from("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF");
+
+// The website allows only so many uploads per 15 minutes. When it says "slow down", wait it out and carry on.
+async function sendWithRetry(label: string, send: () => Promise<Response>): Promise<Response> {
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    const response = await send();
+    if (response.status !== 429) return response;
+    const waitSeconds = Math.min(Math.max(Number(response.headers.get("retry-after")) || 60, 10), 900);
+    console.log(`  The site's upload limit is reached (${label}). Waiting ${waitSeconds} seconds, then continuing...`);
+    await new Promise((resolve) => setTimeout(resolve, (waitSeconds + 2) * 1000));
+  }
+  throw new Error(`Still limited by the site after many tries: ${label}`);
+}
+
+// Adds the pictures and files that live on the website's disk. It works from what is in the database, so it can be run again
+// ("-- --photos-only") to finish an interrupted run: anything that already has its files is skipped.
+async function uploadAssets(adminEmail: string) {
+  const site = process.env.DEMO_SITE_URL?.replace(/\/+$/, "");
+  if (!site) return console.log("DEMO_SITE_URL not set, so no photos were added.");
+  const password = process.env.SEED_SUPER_ADMIN_PASSWORD;
+  if (!password) throw new Error("Set SEED_SUPER_ADMIN_PASSWORD to upload photos");
+
+  const login = await fetch(`${site}/api/auth/login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email: adminEmail, password }) });
+  if (!login.ok) throw new Error(`Could not sign in to ${site} to upload photos (${login.status})`);
+  const cookie = (login.headers.getSetCookie?.() ?? []).map((value) => value.split(";")[0]).join("; ");
+  const pdfBlob = () => new Blob([new Uint8Array(PDF)], { type: "application/pdf" });
+
+  // Every demo person gets an ID copy, so the identity checks pass when you approve things during the demo.
+  const people = await prisma.user.findMany({ where: { email: { endsWith: DEMO_DOMAIN }, idDocumentFileId: null }, select: { id: true, email: true } });
+  for (const person of people) {
+    const response = await sendWithRetry(person.email, () => {
+      const form = new FormData();
+      form.append("document", pdfBlob(), "demo-id.pdf");
+      return fetch(`${site}/api/users/${person.id}/id-document`, { method: "POST", headers: { Cookie: cookie }, body: form });
+    });
+    if (!response.ok) throw new Error(`ID upload failed for ${person.email} (${response.status})`);
+  }
+  console.log(people.length > 0 ? `ID copies added for ${people.length} demo people` : "ID copies already there");
+
+  const pending = await prisma.ownershipTransfer.findFirst({ where: { kind: "handover", status: "InReview", property: { name: "Banilad Family House", owner: { email: { endsWith: DEMO_DOMAIN } } } }, include: { _count: { select: { files: true } } } });
+  if (pending && pending._count.files === 0) {
+    const response = await sendWithRetry("deed of sale", () => {
+      const form = new FormData();
+      form.append("documents", pdfBlob(), "deed-of-sale.pdf");
+      return fetch(`${site}/api/transfers/${pending.id}/documents`, { method: "POST", headers: { Cookie: cookie }, body: form });
+    });
+    if (!response.ok) throw new Error(`Proof upload failed (${response.status})`);
+    console.log("Deed of sale attached to the pending transfer");
+  }
+
+  const upload = async (path: string, label: string, hue: number) => {
+    const response = await sendWithRetry(label, async () => {
+      const form = new FormData();
+      for (const [index, name] of [`${label} - living area`, `${label} - bedroom`, `${label} - kitchen`].entries()) {
+        form.append("photos", new Blob([new Uint8Array(await placeholderPhoto(name, hue, index))], { type: "image/jpeg" }), `${slug(name)}.jpg`);
+      }
+      return fetch(`${site}/api${path}`, { method: "POST", headers: { Cookie: cookie }, body: form });
+    });
+    if (!response.ok) throw new Error(`Photo upload failed for ${path} (${response.status}): ${(await response.text()).slice(0, 200)}`);
+  };
+
+  for (const seed of PROPERTIES) {
+    const property = await prisma.property.findFirst({ where: { name: seed.name, owner: { email: { endsWith: DEMO_DOMAIN } } }, include: { units: { include: { _count: { select: { files: true } } } }, _count: { select: { files: true } } } });
+    if (!property) continue;
+    let added = false;
+    if (property._count.files === 0) {
+      await upload(`/properties/${property.id}/photos`, seed.name, seed.hue);
+      added = true;
+    }
+    for (const unit of property.units) {
+      if (unit._count.files > 0) continue;
+      await upload(`/units/${unit.id}/photos`, `${seed.name}, ${unit.unitNumber}`, seed.hue);
+      added = true;
+    }
+    console.log(added ? `Photos added: ${seed.name}` : `Photos already there: ${seed.name}`);
+  }
+
+  // The uploads would fill "Recent activity" with photo and document lines, so leave only the approvals and decisions.
+  await new Promise((resolve) => setTimeout(resolve, 2000));
+  const demoPeople = await prisma.user.findMany({ where: { email: { endsWith: DEMO_DOMAIN } }, select: { id: true } });
+  const demoProps = await prisma.property.findMany({ where: { owner: { email: { endsWith: DEMO_DOMAIN } } }, select: { id: true, units: { select: { id: true } } } });
+  const demoTransfers = await prisma.ownershipTransfer.findMany({ where: { property: { owner: { email: { endsWith: DEMO_DOMAIN } } } }, select: { id: true } });
+  const entityIds = [...demoPeople.map((item) => item.id), ...demoProps.flatMap((item) => [item.id, ...item.units.map((unit) => unit.id)]), ...demoTransfers.map((item) => item.id)];
+  await prisma.auditLog.deleteMany({ where: { entityId: { in: entityIds }, OR: [{ action: { contains: "photo" } }, { action: { contains: "document" } }] } });
+}
+
 async function main() {
   if (process.argv.includes("--remove")) return removeDemo();
-  const startedAt = new Date();
 
   const adminEmail = process.env.SEED_SUPER_ADMIN_EMAIL?.trim().toLowerCase();
   if (!adminEmail) throw new Error("Set SEED_SUPER_ADMIN_EMAIL (the super admin who approves the demo homes)");
   const admin = await prisma.user.findUnique({ where: { email: adminEmail } });
   if (!admin) throw new Error(`No account for ${adminEmail}. Run "npm run seed" first.`);
+  if (process.argv.includes("--photos-only")) return uploadAssets(adminEmail);
   if (await prisma.user.findFirst({ where: { email: { endsWith: DEMO_DOMAIN } } })) {
     throw new Error('Demo data is already there. Run again with "-- --remove" first if you want to start over.');
   }
@@ -421,51 +508,7 @@ async function main() {
 
   console.log("Demo data added: 3 owners, 3 tenants, 2 renters, 11 properties (9 listed, 1 waiting for review, 1 sent back; houses, flats, rooms, bedspaces, buildings and commercial), 6 rent requests, 3 tenancies, 3 ownership transfers.");
 
-  // ── Photos, uploaded through the running website ──
-  const site = process.env.DEMO_SITE_URL?.replace(/\/+$/, "");
-  if (!site) return console.log("DEMO_SITE_URL not set, so no photos were added.");
-  const password = process.env.SEED_SUPER_ADMIN_PASSWORD;
-  if (!password) throw new Error("Set SEED_SUPER_ADMIN_PASSWORD to upload photos");
-
-  const login = await fetch(`${site}/api/auth/login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email: adminEmail, password }) });
-  if (!login.ok) throw new Error(`Could not sign in to ${site} to upload photos (${login.status})`);
-  const cookie = (login.headers.getSetCookie?.() ?? []).map((value) => value.split(";")[0]).join("; ");
-
-  const upload = async (path: string, label: string, hue: number) => {
-    const form = new FormData();
-    const names = [`${label} - living area`, `${label} - bedroom`, `${label} - kitchen`];
-    for (const [index, name] of names.entries()) {
-      form.append("photos", new Blob([new Uint8Array(await placeholderPhoto(name, hue, index))], { type: "image/jpeg" }), `${slug(name)}.jpg`);
-    }
-    const response = await fetch(`${site}/api${path}`, { method: "POST", headers: { Cookie: cookie }, body: form });
-    if (!response.ok) throw new Error(`Photo upload failed for ${path} (${response.status}): ${(await response.text()).slice(0, 200)}`);
-  };
-
-  // Every demo person gets an ID copy, so the identity checks pass when you approve things during the demo.
-  const idForm = async () => {
-    const form = new FormData();
-    form.append("document", new Blob([new Uint8Array(Buffer.from("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF"))], { type: "application/pdf" }), "demo-id.pdf");
-    return form;
-  };
-  for (const person of [...Object.values(owners), ...Object.values(tenants), ...Object.values(renters)]) {
-    const response = await fetch(`${site}/api/users/${person.id}/id-document`, { method: "POST", headers: { Cookie: cookie }, body: await idForm() });
-    if (!response.ok) throw new Error(`ID upload failed for ${person.email} (${response.status})`);
-  }
-  console.log("ID copies added for the demo people");
-  const proofForm = new FormData();
-  proofForm.append("documents", new Blob([new Uint8Array(Buffer.from("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF"))], { type: "application/pdf" }), "deed-of-sale.pdf");
-  const proofResponse = await fetch(`${site}/api/transfers/${handover.id}/documents`, { method: "POST", headers: { Cookie: cookie }, body: proofForm });
-  if (!proofResponse.ok) throw new Error(`Proof upload failed (${proofResponse.status})`);
-  console.log("Deed of sale attached to the pending transfer");
-
-  for (const seed of PROPERTIES) {
-    await upload(`/properties/${propertyIds[seed.key]}/photos`, seed.name, seed.hue);
-    for (const unit of seed.units) await upload(`/units/${unitIds[unit.key]}/photos`, `${seed.name}, ${unit.unitNumber}`, seed.hue);
-    console.log(`Photos added: ${seed.name}`);
-  }
-  // The uploads above would fill "Recent activity" with photo lines, so leave only the approvals and decisions.
-  await new Promise((resolve) => setTimeout(resolve, 2000));
-  await prisma.auditLog.deleteMany({ where: { actorId: admin.id, createdAt: { gte: startedAt }, action: { contains: "photo" } } });
+  await uploadAssets(adminEmail);
 }
 
 main()
