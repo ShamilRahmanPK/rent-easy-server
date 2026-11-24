@@ -252,6 +252,191 @@ async function structureChecks(admin: Client, staff: Client) {
   check("transfers: people see only their own", mine.body?.total >= 3 && mine.body.items.every((item: any) => [item.fromOwner.email, item.toUser.email, item.initiatedBy.email].includes(buyer.email)), mine.body?.total);
 }
 
+// Owner requests, saved homes and searches with alerts, maintenance requests and lease agreements.
+async function featureChecks(admin: Client, staff: Client) {
+  const { runSavedSearchAlerts } = await import("../src/services/savedAlerts.js");
+  const { closeStaleResolved } = await import("../src/services/maintenance.js");
+  const aUnit = (unitNumber: string, extra: Record<string, unknown> = {}) => ({ unitNumber, unitType: "one_bedroom", bedrooms: 1, bathrooms: 1, floorArea: 30, furnishing: "Unfurnished", monthlyRent: 20000, securityDeposit: 40000, minLeaseMonths: 12, ...extra });
+  const png = async () => image(90, 140, 120);
+
+  const owner = await registerVerified("fowner"); await completeIdentity(owner.client);
+  const tenant = await registerVerified("ftenant"); await completeIdentity(tenant.client);
+  const renter = await registerVerified("frenter"); await completeIdentity(renter.client);
+  const outsider = await registerVerified("foutsider"); await completeIdentity(outsider.client);
+
+  const property = await owner.client.post("/api/properties", { name: `Feature ${TAG} Residences`, propertyType: "apartment_building", kind: "building", rentMode: "whole", streetAddress: "7 Feature Street", city: "Feature City", province: "Cebu", country: "Philippines" });
+  const pid = property.body.id as string;
+  const u101 = (await owner.client.post(`/api/properties/${pid}/units`, aUnit("101"))).body;
+  const u102 = (await owner.client.post(`/api/properties/${pid}/units`, aUnit("102", { monthlyRent: 25000 }))).body;
+  await prisma.property.update({ where: { id: pid }, data: { approvalStatus: "Approved", listingStatus: "Listed" } });
+  await prisma.userRole.create({ data: { userId: owner.id, role: "owner" } });
+
+  // ── 1. Owners see requests on their homes
+  const asked = await renter.client.post(`/api/units/${u102.id}/rent-requests`, { message: "I would like to move in next month." });
+  check("requests: a renter asks for a home", asked.status === 201, asked.body);
+  check("requests: the owner is told about the interest", (await owner.client.get("/api/notifications?pageSize=100")).body?.items?.some((item: any) => item.type === "rent_request.interest" && item.link === "/owner/requests"));
+  const ownerRequests = await owner.client.get("/api/owner/requests");
+  const first = ownerRequests.body?.items?.[0];
+  check("requests: the owner sees the request with the name and message", ownerRequests.body?.total === 1 && first?.requester?.fullName === "Smoke frenter" && first.message.includes("move in") && first.status === "Pending", ownerRequests.body);
+  check("requests: the requester is shown as verified", first?.requester?.verified === true);
+  check("requests: the owner never sees contact details", !JSON.stringify(first).includes("@example.test") && !JSON.stringify(first).includes("+63"), first);
+  check("requests: another owner sees none of them", (await outsider.client.get("/api/owner/requests")).body?.total === 0);
+  check("requests: the status filter works", (await owner.client.get("/api/owner/requests?status=Approved")).body?.total === 0 && (await owner.client.get(`/api/owner/requests?status=Pending&propertyId=${pid}`)).body?.total === 1);
+  const summary = await owner.client.get("/api/owner/summary");
+  check("requests: the summary counts what is waiting, per property", summary.body?.pendingRequests === 1 && summary.body.byProperty?.[pid]?.pendingRequests === 1 && summary.body.byProperty[pid].totalRequests === 1, summary.body);
+  check("requests: the owner still cannot decide it (403)", (await owner.client.post(`/api/rent-requests/${asked.body.id}/decision`, { action: "approve" })).status === 403);
+
+  // The tenant for the maintenance and lease checks.
+  const rented = await admin.post("/api/tenancies", { unitId: u101.id, tenantId: tenant.id, startDate: "2026-11-01" });
+  const tenancyId = rented.body?.id as string;
+  check("setup: a tenant is linked to unit 101", rented.status === 201, rented.body);
+
+  // ── 2. Saved homes
+  check("saved: signing in is needed (401)", (await new Client().get("/api/saved/homes/ids")).status === 401);
+  check("saved: a home that is not available cannot be saved (404)", (await renter.client.put(`/api/saved/homes/${u101.id}`)).status === 404);
+  check("saved: a renter saves a home", (await renter.client.put(`/api/saved/homes/${u102.id}`)).body?.saved === true);
+  check("saved: saving twice is fine", (await renter.client.put(`/api/saved/homes/${u102.id}`)).status === 200);
+  check("saved: the heart ids include it", (await renter.client.get("/api/saved/homes/ids")).body?.ids?.includes(u102.id));
+  const savedList = await renter.client.get("/api/saved/homes");
+  check("saved: the list shows it as available with its rent", savedList.body?.total === 1 && savedList.body.items[0].available === true && savedList.body.items[0].monthlyRent === 25000 && savedList.body.items[0].property.name.includes("Feature"), savedList.body);
+  check("saved: other people do not see it", (await outsider.client.get("/api/saved/homes")).body?.total === 0);
+
+  // Price drop
+  const before = (await renter.client.get("/api/notifications?pageSize=100")).body?.items?.filter((item: any) => item.type === "saved_home.price_drop").length ?? 0;
+  await owner.client.patch(`/api/units/${u102.id}`, { monthlyRent: 27000 });
+  check("saved: a rent increase sends no price alert", ((await renter.client.get("/api/notifications?pageSize=100")).body?.items?.filter((item: any) => item.type === "saved_home.price_drop").length ?? 0) === before);
+  await owner.client.patch(`/api/units/${u102.id}`, { monthlyRent: 23000 });
+  const drop = (await renter.client.get("/api/notifications?pageSize=100")).body?.items?.find((item: any) => item.type === "saved_home.price_drop");
+  check("saved: a rent drop tells the people who saved the home", Boolean(drop) && drop.message.includes("23,000") && drop.link === `/residences/${u102.id}`, drop);
+
+  // ── Saved searches and alerts
+  check("search: an empty search is refused (400)", (await renter.client.post("/api/saved/searches", { query: "" })).status === 400);
+  check("search: an invalid search is refused (400)", (await renter.client.post("/api/saved/searches", { query: "rentalType=castle" })).status === 400);
+  const saved = await renter.client.post("/api/saved/searches", { query: `q=${TAG}&page=3` });
+  check("search: a search is saved with a readable name and no page", saved.status === 201 && saved.body.query === `q=${TAG}` && saved.body.alerts === true && saved.body.name.length > 0 && saved.body.matches >= 1, saved.body);
+  check("search: the same search twice is refused (409)", (await renter.client.post("/api/saved/searches", { query: `q=${TAG}` })).status === 409);
+  const flats = await renter.client.post("/api/saved/searches", { query: "city=Quezon+City&rentalType=flat&maxRent=25000" });
+  check("search: the name describes the filters", flats.status === 201 && /Flats in Quezon City up to PHP 25,000/.test(flats.body.name), flats.body?.name);
+  check("search: a person lists only their own", (await renter.client.get("/api/saved/searches")).body?.length === 2 && (await outsider.client.get("/api/saved/searches")).body?.length === 0);
+  check("search: alerts can be switched off and on", (await renter.client.patch(`/api/saved/searches/${saved.body.id}`, { alerts: false })).body?.alerts === false && (await renter.client.patch(`/api/saved/searches/${saved.body.id}`, { alerts: true })).body?.alerts === true);
+  check("search: it can be renamed", (await renter.client.patch(`/api/saved/searches/${saved.body.id}`, { name: "Feature homes" })).body?.name === "Feature homes");
+  check("search: someone else cannot change it (404)", (await outsider.client.patch(`/api/saved/searches/${saved.body.id}`, { alerts: false })).status === 404);
+  check("search: removing one works", (await renter.client.delete(`/api/saved/searches/${flats.body.id}`)).status === 200);
+
+  await prisma.savedSearch.update({ where: { id: saved.body.id }, data: { lastCheckedAt: new Date() } });
+  check("alerts: nothing new yet, nobody is told", (await runSavedSearchAlerts()) === 0);
+  await owner.client.post(`/api/properties/${pid}/units`, aUnit("103"));
+  const sent = await runSavedSearchAlerts();
+  const alert = (await renter.client.get("/api/notifications?pageSize=100")).body?.items?.find((item: any) => item.type === "saved_search.matches");
+  check("alerts: a new matching home tells the renter", sent >= 1 && Boolean(alert) && alert.title.includes("Feature homes") && alert.message.includes("103") && alert.link === `/homes?q=${TAG}`, alert);
+  check("alerts: running again does not repeat it", (await runSavedSearchAlerts()) === 0);
+  await renter.client.patch(`/api/saved/searches/${saved.body.id}`, { alerts: false });
+  await owner.client.post(`/api/properties/${pid}/units`, aUnit("104"));
+  check("alerts: a search with alerts off stays quiet", (await runSavedSearchAlerts()) === 0);
+  check("alerts: the email wording exists and is sent", (await prisma.mailJob.count({ where: { toEmail: renter.email, template: "saved_search_matches" } })) === 1);
+
+  // ── 6. Maintenance
+  const report = { category: "plumbing", priority: "normal", title: "The kitchen tap leaks", description: "Water drips under the sink all day." };
+  check("maintenance: only a tenant can report (403)", (await renter.client.post("/api/maintenance", report)).status === 403);
+  check("maintenance: a title and description are needed (400)", (await tenant.client.post("/api/maintenance", { ...report, title: "x" })).status === 400);
+  const made = await tenant.client.post("/api/maintenance", report);
+  const mid = made.body?.id as string;
+  check("maintenance: a tenant reports a problem", made.status === 201 && made.body.status === "Open" && made.body.unit.unitNumber === "101" && made.body.actions.includes("status:Cancelled") && made.body.actions.includes("comment"), made.body);
+  check("maintenance: the owner is told", (await owner.client.get("/api/notifications?pageSize=100")).body?.items?.some((item: any) => item.type === "maintenance.update" && item.link === `/maintenance/${mid}`));
+  const photo = await tenant.client.call("POST", `/api/maintenance/${mid}/photos`, undefined, await fileForm("photos", [{ name: "tap.jpg", data: await png(), type: "image/jpeg" }]));
+  check("maintenance: the tenant adds a photo", photo.status === 201 && photo.body?.[0]?.downloadUrl, photo.body);
+  const fileId = photo.body?.[0]?.id as string;
+  check("maintenance: the owner and the team can see the photo, a stranger cannot", (await owner.client.get(`/api/files/${fileId}/download`)).status === 200 && (await admin.get(`/api/files/${fileId}/download`)).status === 200 && (await renter.client.get(`/api/files/${fileId}/download`)).status === 404);
+  check("maintenance: the photo cannot be deleted (400)", (await tenant.client.delete(`/api/files/${fileId}`)).status === 400);
+  check("maintenance: a stranger cannot open the request (404)", (await renter.client.get(`/api/maintenance/${mid}`)).status === 404);
+  check("maintenance: lists are scoped (tenant, owner and team see it, others none)", (await tenant.client.get("/api/maintenance")).body?.total === 1 && (await owner.client.get("/api/maintenance")).body?.total === 1 && (await renter.client.get("/api/maintenance")).body?.total === 0 && (await admin.get("/api/maintenance?pageSize=100")).body?.items?.some((item: any) => item.id === mid));
+  check("maintenance: the owner has one waiting", (await owner.client.get("/api/maintenance/summary")).body?.toHandle === 1);
+  check("maintenance: a tenant cannot start the work (409)", (await tenant.client.post(`/api/maintenance/${mid}/status`, { status: "InProgress" })).status === 409);
+  check("maintenance: the owner acknowledges it", (await owner.client.post(`/api/maintenance/${mid}/status`, { status: "Acknowledged", note: "A plumber comes on Friday." })).body?.status === "Acknowledged");
+  check("maintenance: the tenant is told", (await tenant.client.get("/api/notifications?pageSize=100")).body?.items?.some((item: any) => item.type === "maintenance.update" && item.message.includes("was received") && item.message.includes("Friday")));
+  const talk = await tenant.client.post(`/api/maintenance/${mid}/comments`, { message: "Thank you, I will be home after 5." });
+  check("maintenance: a message joins the conversation with the right role label", talk.status === 201 && talk.body.comments.at(-1).author.role === "Tenant" && talk.body.comments.some((c: any) => c.statusChange === "Acknowledged" && c.author.role === "Owner"), talk.body?.comments);
+  check("maintenance: the owner starts the work", (await owner.client.post(`/api/maintenance/${mid}/status`, { status: "InProgress" })).body?.status === "InProgress");
+  check("maintenance: the owner marks it fixed", (await owner.client.post(`/api/maintenance/${mid}/status`, { status: "Resolved" })).body?.status === "Resolved");
+  check("maintenance: 'not fixed' needs a reason (422)", (await tenant.client.post(`/api/maintenance/${mid}/status`, { status: "Open" })).status === 422);
+  check("maintenance: the tenant reopens it with a reason", (await tenant.client.post(`/api/maintenance/${mid}/status`, { status: "Open", note: "It still drips." })).body?.status === "Open");
+  await owner.client.post(`/api/maintenance/${mid}/status`, { status: "Resolved" });
+  check("maintenance: the team can also act on it", (await staff.get(`/api/maintenance/${mid}`)).body?.actions?.includes("comment"));
+  check("maintenance: the tenant has one to confirm", (await tenant.client.get("/api/maintenance/summary")).body?.toConfirm === 1);
+  const closed = await tenant.client.post(`/api/maintenance/${mid}/status`, { status: "Closed" });
+  check("maintenance: the tenant confirms and it closes", closed.body?.status === "Closed" && closed.body.closedAt && !closed.body.actions.includes("comment"), closed.body);
+  check("maintenance: a closed request takes no more messages (409)", (await tenant.client.post(`/api/maintenance/${mid}/comments`, { message: "Hello" })).status === 409);
+  check("maintenance: finished and active lists separate them", (await tenant.client.get("/api/maintenance?active=true")).body?.total === 0 && (await tenant.client.get("/api/maintenance?active=false")).body?.total === 1);
+
+  const urgent = await tenant.client.post("/api/maintenance", { ...report, priority: "urgent", category: "electrical", title: "Sparks from a socket" });
+  check("maintenance: an urgent problem also alerts the team", urgent.status === 201 && (await admin.get("/api/notifications?pageSize=100")).body?.items?.some((item: any) => item.type === "maintenance.urgent" && item.message.includes("Sparks")));
+  check("maintenance: the owner cannot cancel it (409)", (await owner.client.post(`/api/maintenance/${urgent.body.id}/status`, { status: "Cancelled" })).status === 409);
+  check("maintenance: the tenant can cancel while it is open", (await tenant.client.post(`/api/maintenance/${urgent.body.id}/status`, { status: "Cancelled" })).body?.status === "Cancelled");
+  const stale = await tenant.client.post("/api/maintenance", { ...report, title: "A cracked window" });
+  await owner.client.post(`/api/maintenance/${stale.body.id}/status`, { status: "Resolved" });
+  await prisma.maintenanceRequest.update({ where: { id: stale.body.id }, data: { resolvedAt: new Date(Date.now() - 8 * 86_400_000) } });
+  check("maintenance: an unconfirmed fix closes itself after a week", (await closeStaleResolved()) >= 1 && (await tenant.client.get(`/api/maintenance/${stale.body.id}`)).body?.status === "Closed");
+
+  // ── 9. Lease agreements
+  const draft = await owner.client.post(`/api/tenancies/${tenancyId}/lease`);
+  const lid = draft.body?.id as string;
+  check("lease: the owner makes one, filled in from the home", draft.status === 201 && draft.body.status === "Draft" && draft.body.monthlyRent === 20000 && draft.body.securityDeposit === 40000 && draft.body.landlordName === "Smoke fowner" && draft.body.tenantName === "Smoke ftenant" && draft.body.premises.includes("Feature") && draft.body.startDate === "2026-11-01" && draft.body.endDate === "2027-11-01", draft.body);
+  check("lease: a second one for the same tenancy is refused (409)", (await owner.client.post(`/api/tenancies/${tenancyId}/lease`)).status === 409);
+  check("lease: a stranger cannot make one (404)", (await renter.client.post(`/api/tenancies/${tenancyId}/lease`)).status === 404);
+  const hidden = await tenant.client.get(`/api/tenancies/${tenancyId}/lease`);
+  check("lease: the tenant does not see a draft", hidden.body?.lease === null && hidden.body.canCreate === false && (await tenant.client.get(`/api/leases/${lid}`)).status === 404);
+  check("lease: the owner sees it and may edit and send", (await owner.client.get(`/api/leases/${lid}`)).body?.actions?.includes("send") && (await staff.get(`/api/leases/${lid}`)).body?.actions?.includes("edit"));
+  const edited = await owner.client.patch(`/api/leases/${lid}`, { monthlyRent: 18000, houseRules: "Quiet hours after 10 pm.", dueDay: 5, utilities: "Partly" });
+  check("lease: the terms can be edited while it is a draft", edited.status === 200 && edited.body.monthlyRent === 18000 && edited.body.dueDay === 5 && edited.body.houseRules.includes("Quiet"), edited.body);
+  check("lease: an end date before the start is refused (422)", (await owner.client.patch(`/api/leases/${lid}`, { endDate: "2026-01-01" })).status === 422);
+  check("lease: a day of the month above 28 is refused (400)", (await owner.client.patch(`/api/leases/${lid}`, { dueDay: 31 })).status === 400);
+  check("lease: the tenant cannot edit a draft (403)", (await tenant.client.patch(`/api/leases/${lid}`, { monthlyRent: 1 })).status === 403);
+  check("lease: it cannot be signed before it is sent (409)", (await owner.client.post(`/api/leases/${lid}/sign`, { fullName: "Smoke fowner", agree: true })).status === 409);
+
+  const sentLease = await owner.client.post(`/api/leases/${lid}/send`);
+  check("lease: sending moves it to Sent", sentLease.status === 200 && sentLease.body.status === "Sent" && sentLease.body.actions.includes("sign") && sentLease.body.actions.includes("withdraw"), sentLease.body);
+  check("lease: the tenant is told it is ready", (await tenant.client.get("/api/notifications?pageSize=100")).body?.items?.some((item: any) => item.type === "lease.update" && item.link === `/leases/${lid}`));
+  const seen = await tenant.client.get(`/api/leases/${lid}`);
+  check("lease: the tenant can read it and sign, not edit", seen.status === 200 && seen.body.yourSide === "tenant" && seen.body.actions.includes("sign") && !seen.body.actions.includes("edit"), seen.body?.actions);
+  check("lease: a stranger cannot open it (404)", (await renter.client.get(`/api/leases/${lid}`)).status === 404);
+  check("lease: the tenant cannot change it (403)", (await tenant.client.patch(`/api/leases/${lid}`, { monthlyRent: 1 })).status === 403);
+  check("lease: it cannot be edited once sent (409)", (await owner.client.patch(`/api/leases/${lid}`, { monthlyRent: 19000 })).status === 409);
+  check("lease: a wrong name does not sign it (422)", (await tenant.client.post(`/api/leases/${lid}/sign`, { fullName: "Somebody Else", agree: true })).status === 422);
+  check("lease: the box must be ticked (400)", (await tenant.client.post(`/api/leases/${lid}/sign`, { fullName: "Smoke ftenant", agree: false })).status === 400);
+  check("lease: the team prepares it but never signs for anyone (403)", (await staff.post(`/api/leases/${lid}/sign`, { fullName: "Smoke fowner", agree: true })).status === 403);
+  const back = await owner.client.post(`/api/leases/${lid}/withdraw`);
+  check("lease: it can be taken back before anyone signs", back.body?.status === "Draft");
+  await owner.client.post(`/api/leases/${lid}/send`);
+
+  const tenantSigned = await tenant.client.post(`/api/leases/${lid}/sign`, { fullName: "  smoke   FTENANT ", agree: true });
+  check("lease: the tenant signs (the name matches ignoring case and spaces)", tenantSigned.status === 200 && tenantSigned.body.status === "Sent" && tenantSigned.body.tenantSignedAt && tenantSigned.body.tenantSignedName.includes("FTENANT") && !tenantSigned.body.landlordSignedAt, tenantSigned.body);
+  check("lease: signing twice is refused (409)", (await tenant.client.post(`/api/leases/${lid}/sign`, { fullName: "Smoke ftenant", agree: true })).status === 409);
+  check("lease: after a signature it cannot be taken back (409)", (await owner.client.post(`/api/leases/${lid}/withdraw`)).status === 409);
+  check("lease: the owner is told the tenant signed", (await owner.client.get("/api/notifications?pageSize=100")).body?.items?.some((item: any) => item.type === "lease.update" && item.message.includes("signed")));
+  const bothSigned = await owner.client.post(`/api/leases/${lid}/sign`, { fullName: "Smoke fowner", agree: true });
+  check("lease: the owner signs and it becomes Signed", bothSigned.status === 200 && bothSigned.body.status === "Signed" && bothSigned.body.landlordSignedAt, bothSigned.body);
+  check("lease: both sides are told it is signed", (await tenant.client.get("/api/notifications?pageSize=100")).body?.items?.some((item: any) => item.title === "The lease agreement is signed") && (await owner.client.get("/api/notifications?pageSize=100")).body?.items?.some((item: any) => item.title === "The lease agreement is signed"));
+  check("lease: a signed lease cannot be changed or cancelled (409)", (await owner.client.patch(`/api/leases/${lid}`, { monthlyRent: 1 })).status === 409 && (await owner.client.post(`/api/leases/${lid}/cancel`)).status === 409);
+
+  const pdfOwner = await fetch(`${BASE}/api/leases/${lid}/pdf`, { headers: { cookie: `token=${owner.client.token}` } });
+  const pdfBytes = Buffer.from(await pdfOwner.arrayBuffer());
+  check("lease: the owner downloads a PDF", pdfOwner.status === 200 && pdfOwner.headers.get("content-type") === "application/pdf" && pdfBytes.subarray(0, 5).toString() === "%PDF-" && pdfBytes.length > 2500, { status: pdfOwner.status, size: pdfBytes.length });
+  const pdfTenant = await fetch(`${BASE}/api/leases/${lid}/pdf`, { headers: { cookie: `token=${tenant.client.token}` } });
+  check("lease: the tenant downloads it too, a stranger cannot", pdfTenant.status === 200 && (await fetch(`${BASE}/api/leases/${lid}/pdf`, { headers: { cookie: `token=${renter.client.token}` } })).status === 404);
+  check("lease: the list is scoped to the parties", (await tenant.client.get("/api/leases")).body?.total === 1 && (await owner.client.get("/api/leases")).body?.total === 1 && (await renter.client.get("/api/leases")).body?.total === 0);
+
+  // A cancelled lease makes room for a new one (second tenancy).
+  const decided = await admin.post(`/api/rent-requests/${asked.body.id}/decision`, { action: "approve", startDate: "2026-12-01" });
+  const tenancy2 = (await renter.client.get("/api/tenancies")).body?.items?.[0]?.id as string;
+  check("lease: a second tenancy exists to try cancelling", decided.status === 200 && Boolean(tenancy2), decided.body);
+  const savedAfter = await renter.client.get("/api/saved/homes");
+  check("saved: a home that was rented stays in the list, marked unavailable", savedAfter.body?.items?.[0]?.available === false, savedAfter.body?.items?.[0]);
+  const lease2 = await admin.post(`/api/tenancies/${tenancy2}/lease`);
+  check("lease: the team can make one too", lease2.status === 201 && lease2.body.landlordName === "Smoke fowner", lease2.body);
+  check("lease: a draft can be cancelled", (await admin.post(`/api/leases/${lease2.body.id}/cancel`)).body?.status === "Cancelled");
+  check("lease: after cancelling, a new one can be made", (await admin.post(`/api/tenancies/${tenancy2}/lease`)).status === 201);
+}
+
 async function run() {
   console.log(`\nSmoke test against ${BASE}  (tag ${TAG})\n`);
 
@@ -583,6 +768,7 @@ async function run() {
   check("audit: owner cannot read the log (403)", (await owner.get("/api/audit-logs")).status === 403);
 
   await structureChecks(admin, staff);
+  await featureChecks(admin, staff);
 
   // ── Email queue
   const tagMails = () => prisma.mailJob.findMany({ where: { toEmail: { contains: TAG } } });
@@ -605,6 +791,15 @@ async function cleanup() {
   const users = await prisma.user.findMany({ where: { email: { contains: TAG } }, select: { id: true } });
   const ids = users.map((user) => user.id);
   const properties = await prisma.property.findMany({ where: { ownerId: { in: ids } }, select: { id: true, units: { select: { id: true } } } });
+  const propertyIds = properties.map((p) => p.id);
+  const maintenanceIds = (await prisma.maintenanceRequest.findMany({ where: { OR: [{ reportedById: { in: ids } }, { unit: { propertyId: { in: propertyIds } } }] }, select: { id: true } })).map((m) => m.id);
+  await prisma.fileAsset.deleteMany({ where: { maintenanceId: { in: maintenanceIds } } });
+  await prisma.maintenanceComment.deleteMany({ where: { requestId: { in: maintenanceIds } } });
+  await prisma.maintenanceRequest.deleteMany({ where: { id: { in: maintenanceIds } } });
+  for (const id of maintenanceIds) await fs.rm(path.join(env.uploadRoot, "private", "maintenance", id), { recursive: true, force: true });
+  await prisma.lease.deleteMany({ where: { OR: [{ landlordId: { in: ids } }, { createdById: { in: ids } }, { tenancy: { unit: { propertyId: { in: propertyIds } } } }] } });
+  await prisma.savedHome.deleteMany({ where: { OR: [{ userId: { in: ids } }, { unit: { propertyId: { in: propertyIds } } }] } });
+  await prisma.savedSearch.deleteMany({ where: { userId: { in: ids } } });
   await prisma.rentRequest.deleteMany({ where: { OR: [{ userId: { in: ids } }, { unit: { propertyId: { in: properties.map((p) => p.id) } } }] } });
   await prisma.tenancy.deleteMany({ where: { OR: [{ tenantId: { in: ids } }, { createdById: { in: ids } }, { unit: { propertyId: { in: properties.map((p) => p.id) } } }] } });
   const transferIds = (await prisma.ownershipTransfer.findMany({ where: { OR: [{ initiatedById: { in: ids } }, { propertyId: { in: properties.map((p) => p.id) } }] }, select: { id: true } })).map((t) => t.id);

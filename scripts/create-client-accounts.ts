@@ -6,7 +6,8 @@ import { PrismaClient, type Role } from "@prisma/client";
 
 // Creates one ready-to-use account for each kind of person, so a client can try the live site:
 //   renter, owner, tenant, admin and super admin.
-// The owner gets a small listed property, the tenant rents one of its units, and the renter has one request waiting,
+// The owner gets a small listed property, the tenant rents one of its units, and the renter has one request waiting.
+// The renter also has a saved home and search, the tenant has a problem report being handled and a lease to sign,
 // so every account has something real to look at.
 //
 //   DATABASE_URL=... SEED_SUPER_ADMIN_EMAIL=... SEED_SUPER_ADMIN_PASSWORD=... DEMO_SITE_URL=https://renteasy.ph \
@@ -140,6 +141,34 @@ async function main() {
   }
   for (const [kind, role] of [["owner", "owner"], ["tenant", "tenant"]] as const) {
     await prisma.userRole.upsert({ where: { userId_role: { userId: accounts.get(kind)!.id, role } }, create: { userId: accounts.get(kind)!.id, role }, update: {} });
+  }
+
+  // ── Things to try: a saved home and search, a problem report being handled, and a lease waiting to be signed
+  const tenancy = await prisma.tenancy.findFirstOrThrow({ where: { unitId: rented.id, tenantId } });
+  await prisma.savedHome.upsert({ where: { userId_unitId: { userId: renterId, unitId: byNumber("102").id } }, create: { userId: renterId, unitId: byNumber("102").id }, update: {} });
+  if (!(await prisma.savedSearch.findFirst({ where: { userId: renterId } }))) {
+    await prisma.savedSearch.create({ data: { userId: renterId, name: "Flats in Cebu City", query: "city=Cebu+City&rentalType=flat", alerts: true } });
+  }
+  if (!(await prisma.maintenanceRequest.findFirst({ where: { tenancyId: tenancy.id } }))) {
+    const report = await prisma.maintenanceRequest.create({
+      data: { tenancyId: tenancy.id, unitId: rented.id, reportedById: tenantId, category: "electrical", priority: "normal", title: "The bathroom light does not work", description: "The light in the bathroom stopped working two days ago. The bulb was changed but it did not help.", status: "Acknowledged" },
+    });
+    await prisma.maintenanceComment.createMany({
+      data: [
+        { requestId: report.id, authorId: ownerId, statusChange: "Acknowledged", message: "Thank you for telling us. An electrician will visit on Friday afternoon." },
+        { requestId: report.id, authorId: tenantId, message: "Thank you. I will be home after 3 pm." },
+      ],
+    });
+  }
+  if (!(await prisma.lease.findUnique({ where: { tenancyId: tenancy.id } }))) {
+    await prisma.lease.create({
+      data: {
+        tenancyId: tenancy.id, status: "Sent", sentAt: new Date(), landlordId: ownerId, landlordName: "Guest Owner", tenantName: "Guest Tenant",
+        premises: "Unit 101, Sample Residences, Gorordo Avenue, Lahug, Cebu City, Cebu", monthlyRent: 15000, securityDeposit: 30000, advanceMonths: 1,
+        startDate: tenancy.startDate, endDate: new Date(tenancy.startDate.getTime() + 365 * DAY), dueDay: 1, noticePeriodMonths: 1, utilities: "Partly",
+        petsAllowed: false, smokingAllowed: false, houseRules: "Quiet hours after 10 pm.", createdById: ownerId,
+      },
+    });
   }
 
   // ── Files that live on the website's disk, uploaded through the website
