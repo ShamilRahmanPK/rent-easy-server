@@ -13,7 +13,7 @@ filesRouter.use(requireAuth);
 async function loadAccessibleFile(user: AuthUser, fileId: string) {
   const asset = await prisma.fileAsset.findUnique({
     where: { id: fileId },
-    include: { transfer: { select: { fromOwnerId: true, toUserId: true, initiatedById: true } }, property: { select: { ownerId: true, submittedAt: true, approvalStatus: true, listingStatus: true } }, unit: { select: { property: { select: { ownerId: true, approvalStatus: true, listingStatus: true } } } } },
+    include: { maintenance: { select: { reportedById: true, tenancy: { select: { tenantId: true } }, unit: { select: { property: { select: { ownerId: true } } } } } }, transfer: { select: { fromOwnerId: true, toUserId: true, initiatedById: true } }, property: { select: { ownerId: true, submittedAt: true, approvalStatus: true, listingStatus: true } }, unit: { select: { property: { select: { ownerId: true, approvalStatus: true, listingStatus: true } } } } },
   });
   if (!asset) throw notFound("File not found");
 
@@ -21,6 +21,13 @@ async function loadAccessibleFile(user: AuthUser, fileId: string) {
   if (asset.transfer) {
     const party = [asset.transfer.fromOwnerId, asset.transfer.toUserId, asset.transfer.initiatedById].includes(user.id);
     if (!isStaff(user) && !party) throw notFound("File not found");
+    return asset;
+  }
+
+  // Photos of a problem are for the tenant, the owner of the home and the team.
+  if (asset.maintenance) {
+    const people = [asset.maintenance.reportedById, asset.maintenance.tenancy.tenantId, asset.maintenance.unit.property.ownerId];
+    if (!isStaff(user) && !people.includes(user.id)) throw notFound("File not found");
     return asset;
   }
 
@@ -54,6 +61,7 @@ filesRouter.delete("/:id", async (request, response) => {
   const asset = await loadAccessibleFile(user, routeParam(request, "id"));
   if (asset.kind === "avatar" || asset.kind === "id_document") throw badRequest("Upload a new file to replace this one");
   if (asset.kind === "transfer_document") throw badRequest("Proof for an ownership transfer cannot be deleted");
+  if (asset.kind === "maintenance_photo") throw badRequest("Photos on a maintenance request stay with it");
 
   const siblingScope = asset.propertyId ? { propertyId: asset.propertyId } : { unitId: asset.unitId };
   const siblings = await prisma.fileAsset.count({ where: { ...siblingScope, kind: asset.kind, id: { not: asset.id } } });

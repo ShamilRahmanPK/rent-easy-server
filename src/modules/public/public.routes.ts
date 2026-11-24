@@ -11,51 +11,12 @@ import { prisma } from "../../lib/prisma.js";
 import { money } from "../../lib/serializers.js";
 import { photosOf, serializeUnit } from "../../lib/propertySerializers.js";
 import { AMENITIES } from "../../lib/validation.js";
+import { buildListingWhere, listingQuerySchema, publiclyVisible } from "../../services/listingSearch.js";
 import { publicLimiter } from "../../middleware/rateLimit.js";
 import { getCurrency } from "../../services/settings.js";
 
 const publicRouter = Router();
 publicRouter.use(publicLimiter);
-
-// A unit is public only while it is vacant and its property is approved and listed.
-const publiclyVisible: Prisma.UnitWhereInput = {
-  status: "Vacant",
-  property: { approvalStatus: "Approved", listingStatus: "Listed" },
-};
-
-// What renters pick on the search page, and the unit types behind each choice.
-const RENTAL_TYPE_UNITS = {
-  whole_home: ["house"],
-  flat: ["studio", "one_bedroom", "two_bedroom", "three_bedroom"],
-  room: ["room"],
-  bedspace: ["bedspace"],
-  commercial: ["commercial"],
-} as const;
-
-const listingQuerySchema = z.object({
-  page: z.coerce.number().int().min(1).default(1),
-  pageSize: z.coerce.number().int().min(1).max(50).default(12),
-  q: z.string().trim().max(100).optional(),
-  city: z.string().trim().max(100).optional(),
-  minRent: z.coerce.number().min(0).optional(),
-  maxRent: z.coerce.number().min(0).optional(),
-  bedrooms: z.coerce.number().int().min(0).max(20).optional(),
-  bathrooms: z.coerce.number().min(0).max(20).optional(),
-  propertyType: z.enum(["apartment_building", "condominium", "house", "townhouse", "commercial"]).optional(),
-  // What kind of place: "whole_home", "flat", "room", "bedspace" or "commercial"; several can be combined with commas.
-  rentalType: z
-    .string()
-    .optional()
-    .transform((value) => (value ? value.split(",").map((item) => item.trim()).filter(Boolean) : []))
-    .pipe(z.array(z.enum(["whole_home", "flat", "room", "bedspace", "commercial"]))),
-  furnishing: z.enum(["Unfurnished", "SemiFurnished", "FullyFurnished"]).optional(),
-  amenities: z
-    .string()
-    .optional()
-    .transform((value) => (value ? value.split(",").map((item) => item.trim()).filter(Boolean) : []))
-    .pipe(z.array(z.enum(AMENITIES))),
-  sort: z.enum(["newest", "price_asc", "price_desc"]).default("newest"),
-});
 
 publicRouter.get("/config", async (_request, response) => {
   response.json({ currency: await getCurrency() });
@@ -86,32 +47,7 @@ publicRouter.get("/filters", async (_request, response) => {
 publicRouter.get("/listings", async (request, response) => {
   const query = listingQuerySchema.parse(request.query);
 
-  const where: Prisma.UnitWhereInput = {
-    ...publiclyVisible,
-    ...(query.minRent !== undefined || query.maxRent !== undefined
-      ? { monthlyRent: { ...(query.minRent !== undefined ? { gte: query.minRent } : {}), ...(query.maxRent !== undefined ? { lte: query.maxRent } : {}) } }
-      : {}),
-    ...(query.bedrooms !== undefined ? { bedrooms: { gte: query.bedrooms } } : {}),
-    ...(query.bathrooms !== undefined ? { bathrooms: { gte: query.bathrooms } } : {}),
-    ...(query.furnishing ? { furnishing: query.furnishing } : {}),
-    ...(query.rentalType.length > 0 ? { unitType: { in: query.rentalType.flatMap((type) => RENTAL_TYPE_UNITS[type]) } } : {}),
-    property: {
-      approvalStatus: "Approved",
-      listingStatus: "Listed",
-      ...(query.city ? { city: { equals: query.city } } : {}),
-      ...(query.propertyType ? { propertyType: query.propertyType } : {}),
-      ...(query.amenities.length > 0 ? { AND: containsAllItems(query.amenities).map((condition) => ({ amenities: condition })) } : {}),
-      ...(query.q
-        ? {
-            OR: [
-              { name: { contains: query.q } },
-              { city: { contains: query.q } },
-              { streetAddress: { contains: query.q } },
-            ],
-          }
-        : {}),
-    },
-  };
+  const where = buildListingWhere(query);
 
   const orderBy: Prisma.UnitOrderByWithRelationInput[] =
     query.sort === "price_asc" ? [{ monthlyRent: "asc" }, { id: "asc" }] : query.sort === "price_desc" ? [{ monthlyRent: "desc" }, { id: "asc" }] : [{ createdAt: "desc" }, { id: "asc" }];

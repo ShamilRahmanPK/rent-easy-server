@@ -152,6 +152,15 @@ tenanciesRouter.post("/units/:unitId/rent-requests", requireAuth, requireVerifie
     link: `/admin/rent-requests/${created.id}`,
     email: { template: "rent_request_received", variables: { requesterName: user.fullName, unitName: unit.unitNumber, propertyName: unit.property.name } },
   });
+  // The owner hears about the interest too (a name and a message, never contact details).
+  await notifyUser({
+    userId: unit.property.ownerId,
+    type: "rent_request.interest",
+    title: "Someone is interested in your home",
+    message: `${user.fullName} asked to rent ${unit.unitNumber} at ${unit.property.name}. Our team will check the request.`,
+    link: "/owner/requests",
+    email: { template: "owner_request_received", variables: { requesterName: user.fullName, unitName: unit.unitNumber, propertyName: unit.property.name } },
+  });
   response.status(201).json(serializeRentRequest(created, false));
 });
 

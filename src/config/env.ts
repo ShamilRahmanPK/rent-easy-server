@@ -21,6 +21,8 @@ const environmentSchema = z.object({
   // Ownership transfers: days the current owner has to answer a claim, and days an approved transfer waits before it takes effect.
   TRANSFER_RESPONSE_DAYS: z.coerce.number().min(0).max(90).default(14),
   TRANSFER_HOLD_DAYS: z.coerce.number().min(0).max(60).default(7),
+  // How often saved searches are checked for new homes.
+  ALERT_INTERVAL_MINUTES: z.coerce.number().min(1).max(1440).default(15),
   AUTH_RATE_LIMIT: z.coerce.number().int().positive().default(30),
   UPLOAD_RATE_LIMIT: z.coerce.number().int().positive().default(30),
   PUBLIC_RATE_LIMIT: z.coerce.number().int().positive().default(120),

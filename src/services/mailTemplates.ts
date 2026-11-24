@@ -186,6 +186,52 @@ export const TEMPLATES: Record<string, TemplateDefinition> = {
       button("Open the transfer", "{{link}}") +
       paragraph("If this is not what you expected, open the transfer and say so, or contact us."),
   },
+  owner_request_received: {
+    essential: false,
+    placeholders: ["name", "requesterName", "unitName", "propertyName", "link"],
+    subject: "Someone is interested in {{unitName}} at {{propertyName}}",
+    body:
+      paragraph("Hello {{name}},") +
+      paragraph("<strong>{{requesterName}}</strong> asked to rent <strong>{{unitName}}</strong> at <strong>{{propertyName}}</strong>. Our team checks every request and will link the tenant to the home when it is approved.") +
+      button("See your requests", "{{link}}"),
+  },
+  saved_search_matches: {
+    essential: false,
+    placeholders: ["name", "searchName", "count", "details", "link"],
+    subject: "New homes match your search “{{searchName}}”",
+    body:
+      paragraph("Hello {{name}},") +
+      paragraph("{{count}} new home(s) match your saved search <strong>{{searchName}}</strong>: {{details}}") +
+      button("See the homes", "{{link}}") +
+      paragraph("You can turn these alerts off any time in Saved, on RentEasy."),
+  },
+  saved_home_price_drop: {
+    essential: false,
+    placeholders: ["name", "homeName", "newRent", "oldRent", "link"],
+    subject: "The rent went down on a home you saved",
+    body:
+      paragraph("Hello {{name}},") +
+      paragraph("<strong>{{homeName}}</strong> is now <strong>{{newRent}}</strong> a month (it was {{oldRent}}).") +
+      button("Open the home", "{{link}}"),
+  },
+  maintenance_update: {
+    essential: false,
+    placeholders: ["name", "headline", "details", "link"],
+    subject: "{{headline}}",
+    body:
+      paragraph("Hello {{name}},") +
+      paragraph("{{details}}") +
+      button("Open the request", "{{link}}"),
+  },
+  lease_update: {
+    essential: true,
+    placeholders: ["name", "headline", "details", "link"],
+    subject: "{{headline}}",
+    body:
+      paragraph("Hello {{name}},") +
+      paragraph("{{details}}") +
+      button("Open the lease agreement", "{{link}}"),
+  },
   test_email: {
     essential: true,
     placeholders: [],

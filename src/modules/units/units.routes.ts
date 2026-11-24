@@ -11,6 +11,8 @@ import { uploadLimiter } from "../../middleware/rateLimit.js";
 import { imageUpload } from "../../middleware/upload.js";
 import { removeStoredFiles, serializeFile, storeImage } from "../../services/files.js";
 import { notifyUser } from "../../services/notifications.js";
+import { notifyPriceDrop } from "../../services/savedAlerts.js";
+import { getCurrency } from "../../services/settings.js";
 import { MAX_UNIT_PHOTOS, loadManageableProperty, loadManageableUnit } from "../../services/propertyAccess.js";
 import { assertUnitFitsProperty, countOtherUnits } from "../../services/unitRules.js";
 import { packList } from "../../lib/listColumn.js";
@@ -128,6 +130,9 @@ unitsRouter.patch("/units/:id", requireAuth, async (request, response) => {
 
   const updated = await prisma.unit.update({ where: { id: unit.id }, data: toUnitData(changes), include: { files: true } });
   await writeAudit({ request, actorId: user.id, action: "unit.update", entity: "Unit", entityId: unit.id, after: changes });
+  if (changes.monthlyRent !== undefined && Number(changes.monthlyRent) < Number(unit.monthlyRent)) {
+    await notifyPriceDrop({ id: unit.id, unitNumber: updated.unitNumber, propertyName: unit.property.name }, Number(unit.monthlyRent), Number(changes.monthlyRent), await getCurrency());
+  }
   if (user.id !== unit.property.ownerId) {
     await notifyUser({
       userId: unit.property.ownerId,

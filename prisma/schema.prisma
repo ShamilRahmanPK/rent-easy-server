@@ -89,6 +89,39 @@ enum CommercialUse {
   other
 }
 
+enum MaintenanceCategory {
+  plumbing
+  electrical
+  aircon
+  appliance
+  structure
+  pest
+  internet
+  other
+}
+
+enum MaintenancePriority {
+  low
+  normal
+  urgent
+}
+
+enum MaintenanceStatus {
+  Open
+  Acknowledged
+  InProgress
+  Resolved
+  Closed
+  Cancelled
+}
+
+enum LeaseStatus {
+  Draft
+  Sent
+  Signed
+  Cancelled
+}
+
 enum TransferKind {
   handover
   claim
@@ -129,6 +162,7 @@ enum FileKind {
   avatar
   id_document
   transfer_document
+  maintenance_photo
 }
 
 enum TenancyStatus {
@@ -202,6 +236,12 @@ model User {
   transfersReviewed   OwnershipTransfer[] @relation("TransferReviewer")
   historyFrom         OwnershipHistory[]  @relation("HistoryFrom")
   historyTo           OwnershipHistory[]  @relation("HistoryTo")
+  savedHomes          SavedHome[]
+  savedSearches       SavedSearch[]
+  maintenanceReported MaintenanceRequest[] @relation("MaintenanceReporter")
+  maintenanceComments MaintenanceComment[]
+  leasesCreated       Lease[]             @relation("LeaseCreator")
+  leasesAsLandlord    Lease[]             @relation("LeaseLandlord")
 }
 
 model UserRole {
@@ -316,6 +356,8 @@ model Unit {
   tenancies    Tenancy[]
   rentRequests RentRequest[]
   files        FileAsset[]
+  savedBy      SavedHome[]
+  maintenance  MaintenanceRequest[]
 
   @@unique([propertyId, unitNumber])
   @@index([status, monthlyRent])
@@ -340,9 +382,12 @@ model FileAsset {
   user         User?     @relation(fields: [userId], references: [id], onDelete: Cascade)
   transferId   String?
   transfer     OwnershipTransfer? @relation(fields: [transferId], references: [id], onDelete: Cascade)
+  maintenanceId String?
+  maintenance   MaintenanceRequest? @relation(fields: [maintenanceId], references: [id], onDelete: Cascade)
   createdAt    DateTime  @default(now())
 
   @@index([transferId])
+  @@index([maintenanceId])
   @@index([propertyId, kind])
   @@index([unitId, kind])
   @@index([userId, kind])
@@ -363,6 +408,9 @@ model Tenancy {
   createdBy   User          @relation("TenancyCreator", fields: [createdById], references: [id])
   createdAt   DateTime      @default(now())
   updatedAt   DateTime      @updatedAt
+
+  maintenance MaintenanceRequest[]
+  lease       Lease?
 
   @@index([tenantId, status])
   @@index([unitId, status])
@@ -494,6 +542,116 @@ model OwnershipHistory {
   createdAt   DateTime           @default(now())
 
   @@index([propertyId, effectiveAt])
+}
+
+// ───────────────────────── Saved homes and searches ─────────────────────────
+
+model SavedHome {
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  unitId    String
+  unit      Unit     @relation(fields: [unitId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+
+  @@id([userId, unitId])
+  @@index([unitId])
+}
+
+// A search the renter wants to keep. "query" is the same text the Homes page puts in its address (city=Cebu+City&rentalType=flat).
+model SavedSearch {
+  id            String   @id @default(cuid())
+  userId        String
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name          String   @db.VarChar(120)
+  query         String   @db.Text
+  alerts        Boolean  @default(true)
+  lastCheckedAt DateTime @default(now())
+  createdAt     DateTime @default(now())
+
+  @@index([userId])
+  @@index([alerts, lastCheckedAt])
+}
+
+// ───────────────────────── Maintenance ─────────────────────────
+
+model MaintenanceRequest {
+  id           String              @id @default(cuid())
+  tenancyId    String
+  tenancy      Tenancy             @relation(fields: [tenancyId], references: [id])
+  unitId       String
+  unit         Unit                @relation(fields: [unitId], references: [id])
+  reportedById String
+  reportedBy   User                @relation("MaintenanceReporter", fields: [reportedById], references: [id])
+  category     MaintenanceCategory
+  priority     MaintenancePriority @default(normal)
+  title        String              @db.VarChar(160)
+  description  String              @db.Text
+  status       MaintenanceStatus   @default(Open)
+  resolvedAt   DateTime?
+  closedAt     DateTime?
+  createdAt    DateTime            @default(now())
+  updatedAt    DateTime            @updatedAt
+
+  comments MaintenanceComment[]
+  files    FileAsset[]
+
+  @@index([unitId, status])
+  @@index([reportedById])
+  @@index([tenancyId])
+  @@index([status, createdAt])
+}
+
+// A message on a request, or a status change with an optional note.
+model MaintenanceComment {
+  id           String             @id @default(cuid())
+  requestId    String
+  request      MaintenanceRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  authorId     String
+  author       User               @relation(fields: [authorId], references: [id])
+  message      String?            @db.Text
+  statusChange MaintenanceStatus?
+  createdAt    DateTime           @default(now())
+
+  @@index([requestId, createdAt])
+}
+
+// ───────────────────────── Lease agreements ─────────────────────────
+
+// One lease per tenancy. Names and the address are copied in when it is made, so a signed lease never changes afterwards.
+model Lease {
+  id                 String      @id @default(cuid())
+  tenancyId          String      @unique
+  tenancy            Tenancy     @relation(fields: [tenancyId], references: [id])
+  status             LeaseStatus @default(Draft)
+  landlordId         String
+  landlord           User        @relation("LeaseLandlord", fields: [landlordId], references: [id])
+  landlordName       String
+  tenantName         String
+  premises           String      @db.Text
+  monthlyRent        Decimal     @db.Decimal(12, 2)
+  securityDeposit    Decimal?    @db.Decimal(12, 2)
+  advanceMonths      Int         @default(1)
+  startDate          DateTime    @db.Date
+  endDate            DateTime?   @db.Date
+  dueDay             Int         @default(1)
+  noticePeriodMonths Int         @default(1)
+  utilities          Utilities   @default(NotIncluded)
+  petsAllowed        Boolean     @default(false)
+  smokingAllowed     Boolean     @default(false)
+  houseRules         String?     @db.Text
+  additionalTerms    String?     @db.Text
+  createdById        String
+  createdBy          User        @relation("LeaseCreator", fields: [createdById], references: [id])
+  sentAt             DateTime?
+  landlordSignedAt   DateTime?
+  landlordSignedName String?
+  tenantSignedAt     DateTime?
+  tenantSignedName   String?
+  createdAt          DateTime    @default(now())
+  updatedAt          DateTime    @updatedAt
+
+  @@index([status])
+  @@index([landlordId])
 }
 
 // ───────────────────────── System ─────────────────────────

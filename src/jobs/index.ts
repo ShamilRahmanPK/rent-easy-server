@@ -1,5 +1,7 @@
 import { prisma } from "../lib/prisma.js";
 import { processMailQueue } from "../services/mailer.js";
+import { closeStaleResolved } from "../services/maintenance.js";
+import { alertIntervalMs, runSavedSearchAlerts } from "../services/savedAlerts.js";
 import { completeDueTransfers } from "../services/transfers.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -29,6 +31,10 @@ export function startJobs(): () => void {
     setInterval(safely("mail queue", () => processMailQueue()), 10_000),
     // Ownership transfers whose hold has ended become final.
     setInterval(safely("transfers", () => completeDueTransfers()), 60_000),
+    // New homes that match a renter's saved searches.
+    setInterval(safely("saved search alerts", () => runSavedSearchAlerts()), alertIntervalMs()),
+    // Fixed problems the tenant never confirmed close after a week.
+    setInterval(safely("maintenance", () => closeStaleResolved()), 60 * 60 * 1000),
     setInterval(safely("cleanup", cleanup), 6 * 60 * 60 * 1000),
     setTimeout(safely("cleanup", cleanup), 60_000),
   ];

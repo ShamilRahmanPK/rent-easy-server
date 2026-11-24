@@ -12,9 +12,13 @@ import announcementsRouter from "./modules/announcements/announcements.routes.js
 import auditRouter from "./modules/audit/audit.routes.js";
 import authRouter from "./modules/auth/auth.routes.js";
 import filesRouter from "./modules/files/files.routes.js";
+import leasesRouter from "./modules/leases/leases.routes.js";
+import maintenanceRouter from "./modules/maintenance/maintenance.routes.js";
 import notificationsRouter from "./modules/notifications/notifications.routes.js";
+import ownerRouter from "./modules/owner/owner.routes.js";
 import propertiesRouter from "./modules/properties/properties.routes.js";
 import publicRouter from "./modules/public/public.routes.js";
+import savedRouter from "./modules/saved/saved.routes.js";
 import settingsRouter from "./modules/settings/settings.routes.js";
 import tenanciesRouter from "./modules/tenancies/tenancies.routes.js";
 import transfersRouter from "./modules/transfers/transfers.routes.js";
@@ -80,11 +84,15 @@ app.use("/api/users", usersRouter);
 app.use("/api/properties", propertiesRouter);
 app.use("/api/files", filesRouter);
 app.use("/api/notifications", notificationsRouter);
+app.use("/api/owner", ownerRouter);
+app.use("/api/maintenance", maintenanceRouter);
+app.use("/api/saved", savedRouter);
 app.use("/api/announcements", announcementsRouter);
 app.use("/api/settings", settingsRouter);
 app.use("/api/audit-logs", auditRouter);
 app.use("/api", unitsRouter);
 app.use("/api", tenanciesRouter);
+app.use("/api", leasesRouter);
 app.use("/api", transfersRouter);
 
 // The website itself. In production one Node app serves both the API and the React pages,
