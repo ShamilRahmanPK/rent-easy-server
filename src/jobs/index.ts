@@ -1,5 +1,6 @@
 import { prisma } from "../lib/prisma.js";
 import { processMailQueue } from "../services/mailer.js";
+import { expireReservations, nudgeStaleCases } from "../services/cases.js";
 import { closeStaleResolved } from "../services/maintenance.js";
 import { alertIntervalMs, runSavedSearchAlerts } from "../services/savedAlerts.js";
 import { completeDueTransfers } from "../services/transfers.js";
@@ -33,6 +34,9 @@ export function startJobs(): () => void {
     setInterval(safely("transfers", () => completeDueTransfers()), 60_000),
     // New homes that match a renter's saved searches.
     setInterval(safely("saved search alerts", () => runSavedSearchAlerts()), alertIntervalMs()),
+    // Homes held for a renter are released when the hold runs out, and cases nobody touched are brought back to the team.
+    setInterval(safely("case holds", () => expireReservations()), 5 * 60 * 1000),
+    setInterval(safely("case reminders", () => nudgeStaleCases()), 60 * 60 * 1000),
     // Fixed problems the tenant never confirmed close after a week.
     setInterval(safely("maintenance", () => closeStaleResolved()), 60 * 60 * 1000),
     setInterval(safely("cleanup", cleanup), 6 * 60 * 60 * 1000),

@@ -9,15 +9,13 @@ import { prisma } from "../../lib/prisma.js";
 import { isoDateField, toDateOnly } from "../../lib/validation.js";
 import { currentUser, isStaff, requireAuth, type AuthUser } from "../../middleware/auth.js";
 import { buildLeasePdf } from "../../services/leasePdf.js";
+import { createLeaseDraft, leaseInclude } from "../../services/leases.js";
 import { notifyUser } from "../../services/notifications.js";
 
 // Mounted at /api. A lease agreement belongs to a tenancy: the owner or the team prepares it, both sides sign it online.
 const leasesRouter = Router();
 leasesRouter.use(requireAuth);
 
-const leaseInclude = {
-  tenancy: { include: { unit: { include: { property: { select: { id: true, name: true, ownerId: true } } } } } },
-} satisfies Prisma.LeaseInclude;
 type LeaseRecord = Prisma.LeaseGetPayload<{ include: typeof leaseInclude }>;
 
 const editSchema = z
@@ -42,11 +40,6 @@ const listSchema = paginationSchema.extend({ status: z.enum(["Draft", "Sent", "S
 
 const normalize = (value: string) => value.toLowerCase().replace(/\s+/g, " ").trim();
 const day = (date: Date | null) => (date ? date.toISOString().slice(0, 10) : null);
-const addMonths = (date: Date, months: number) => {
-  const copy = new Date(date.getTime());
-  copy.setUTCMonth(copy.getUTCMonth() + months);
-  return copy;
-};
 
 type Side = "owner" | "tenant" | "staff";
 function sidesOf(user: AuthUser, lease: LeaseRecord): Side[] {
@@ -138,40 +131,9 @@ leasesRouter.get("/tenancies/:tenancyId/lease", async (request, response) => {
 
 leasesRouter.post("/tenancies/:tenancyId/lease", async (request, response) => {
   const user = currentUser(request);
-  const tenancy = await prisma.tenancy.findUnique({
-    where: { id: routeParam(request, "tenancyId") },
-    include: { tenant: { select: { fullName: true } }, unit: { include: { property: { include: { owner: { select: { id: true, fullName: true } } } } } } },
-  });
+  const tenancy = await prisma.tenancy.findUnique({ where: { id: routeParam(request, "tenancyId") }, include: { unit: { include: { property: { select: { ownerId: true } } } } } });
   if (!tenancy || (tenancy.unit.property.ownerId !== user.id && !isStaff(user))) throw notFound("Tenancy not found");
-  if (tenancy.status !== "Active") throw conflict("A lease agreement is made for a tenancy that is active");
-  const existing = await prisma.lease.findUnique({ where: { tenancyId: tenancy.id } });
-  if (existing && existing.status !== "Cancelled") throw conflict("This tenancy already has a lease agreement");
-  // A cancelled lease makes room for a new one; the audit log keeps the record of it.
-  if (existing) await prisma.lease.delete({ where: { id: existing.id } });
-
-  const { unit } = tenancy, { property } = unit;
-  const premises = [`Unit ${unit.unitNumber}`, property.name, property.streetAddress, property.city, property.province].filter(Boolean).join(", ");
-  const created = await prisma.lease.create({
-    data: {
-      tenancyId: tenancy.id,
-      landlordId: property.owner.id,
-      landlordName: property.owner.fullName,
-      tenantName: tenancy.tenant.fullName,
-      premises,
-      monthlyRent: unit.monthlyRent,
-      securityDeposit: unit.securityDeposit,
-      advanceMonths: 1,
-      startDate: tenancy.startDate,
-      endDate: unit.minLeaseMonths ? addMonths(tenancy.startDate, unit.minLeaseMonths) : null,
-      dueDay: Math.min(28, tenancy.startDate.getUTCDate()),
-      noticePeriodMonths: unit.noticePeriodMonths ?? 1,
-      utilities: unit.utilities,
-      petsAllowed: unit.petsAllowed,
-      smokingAllowed: unit.smokingAllowed,
-      createdById: user.id,
-    },
-    include: leaseInclude,
-  });
+  const created = await createLeaseDraft(tenancy.id, user.id);
   await writeAudit({ request, actorId: user.id, action: "lease.create", entity: "Lease", entityId: created.id, after: { tenancyId: tenancy.id } });
   response.status(201).json(serializeLease(created, user));
 });

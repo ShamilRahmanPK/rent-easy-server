@@ -11,6 +11,7 @@ import { isoDateField, toDateOnly } from "../../lib/validation.js";
 import { currentUser, isStaff, requireAuth, requireStaff, requireVerifiedEmail } from "../../middleware/auth.js";
 import { assertIdentityComplete } from "../../services/accounts.js";
 import { notifyAdmins, notifyUser } from "../../services/notifications.js";
+import { addMessage, caseInclude, closeCase, releaseHold } from "../../services/cases.js";
 import { createTenancy, endTenancy } from "../../services/tenancy.js";
 
 // Mounted at /api. Authentication is added per route.
@@ -24,7 +25,15 @@ const createSchema = z.object({
   startDate: isoDateField.optional(),
 });
 const endSchema = z.object({ endDate: isoDateField.optional() });
-const requestSchema = z.object({ message: z.string().trim().max(1000).optional() });
+// Some details help the team decide quickly, and the owner is asked later with a summary.
+const requestSchema = z.object({
+  message: z.string().trim().max(1000).optional(),
+  moveInDate: isoDateField.optional(),
+  occupants: z.coerce.number().int().min(1).max(30).optional(),
+  hasPets: z.boolean().optional(),
+  occupation: z.string().trim().max(160).optional(),
+  leaseMonths: z.coerce.number().int().min(1).max(120).optional(),
+});
 const decisionSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("approve"), startDate: isoDateField.optional() }),
   z.object({ action: z.literal("reject"), note: z.string().trim().max(500).optional() }),
@@ -117,6 +126,9 @@ const serializeRentRequest = (item: RentRequestRecord, staff: boolean) => ({
   id: item.id,
   status: item.status,
   message: item.message,
+  stage: item.stage,
+  reservedUntil: item.reservedUntil,
+  moveInDate: item.moveInDate ? item.moveInDate.toISOString().slice(0, 10) : null,
   decisionNote: item.decisionNote,
   decidedAt: item.decidedAt,
   createdAt: item.createdAt,
@@ -127,7 +139,8 @@ const serializeRentRequest = (item: RentRequestRecord, staff: boolean) => ({
 
 tenanciesRouter.post("/units/:unitId/rent-requests", requireAuth, requireVerifiedEmail, async (request, response) => {
   const user = currentUser(request);
-  const { message } = requestSchema.parse(request.body ?? {});
+  const input = requestSchema.parse(request.body ?? {});
+  const { message } = input;
 
   const unit = await prisma.unit.findFirst({
     where: { id: routeParam(request, "unitId"), status: "Vacant", property: { approvalStatus: "Approved", listingStatus: "Listed" } },
@@ -143,24 +156,31 @@ tenanciesRouter.post("/units/:unitId/rent-requests", requireAuth, requireVerifie
     throw conflict("You already have a pending request for this unit");
   }
 
-  const created = await prisma.rentRequest.create({ data: { unitId: unit.id, userId: user.id, message }, include: requestInclude });
+  const created = await prisma.rentRequest.create({
+    data: {
+      unitId: unit.id,
+      userId: user.id,
+      message,
+      moveInDate: input.moveInDate ? toDateOnly(input.moveInDate) : null,
+      occupants: input.occupants ?? null,
+      hasPets: input.hasPets ?? null,
+      occupation: input.occupation || null,
+      leaseMonths: input.leaseMonths ?? null,
+    },
+    include: requestInclude,
+  });
   await writeAudit({ request, actorId: user.id, action: "rent_request.create", entity: "RentRequest", entityId: created.id });
+  // The conversation with RentEasy starts with the renter's own words.
+  if (message) await addMessage({ caseId: created.id, thread: "renter", author: user, kind: "renter", body: message });
+  await addMessage({ caseId: created.id, thread: "renter", author: null, kind: "system", body: "Thank you. We received your request. A member of the RentEasy team will take it, and may ask you a few questions here. You do not need to contact the owner." });
   await notifyAdmins({
     type: "rent_request.received",
     title: "New rent request",
     message: `${user.fullName} asked to rent ${unit.unitNumber} at ${unit.property.name}.`,
-    link: `/admin/rent-requests/${created.id}`,
+    link: `/cases/${created.id}`,
     email: { template: "rent_request_received", variables: { requesterName: user.fullName, unitName: unit.unitNumber, propertyName: unit.property.name } },
   });
-  // The owner hears about the interest too (a name and a message, never contact details).
-  await notifyUser({
-    userId: unit.property.ownerId,
-    type: "rent_request.interest",
-    title: "Someone is interested in your home",
-    message: `${user.fullName} asked to rent ${unit.unitNumber} at ${unit.property.name}. Our team will check the request.`,
-    link: "/owner/requests",
-    email: { template: "owner_request_received", variables: { requesterName: user.fullName, unitName: unit.unitNumber, propertyName: unit.property.name } },
-  });
+  // The owner is not told yet: RentEasy talks to the renter first and asks the owner when everything is clear.
   response.status(201).json(serializeRentRequest(created, false));
 });
 
@@ -178,12 +198,12 @@ tenanciesRouter.get("/rent-requests", requireAuth, async (request, response) => 
 
 tenanciesRouter.post("/rent-requests/:id/cancel", requireAuth, async (request, response) => {
   const user = currentUser(request);
-  const item = await prisma.rentRequest.findUnique({ where: { id: routeParam(request, "id") } });
+  const item = await prisma.rentRequest.findUnique({ where: { id: routeParam(request, "id") }, include: caseInclude });
   if (!item || item.userId !== user.id) throw notFound("Request not found");
   if (item.status !== "Pending") throw conflict("Only a pending request can be cancelled");
 
-  const updated = await prisma.rentRequest.update({ where: { id: item.id }, data: { status: "Cancelled", decidedAt: new Date() }, include: requestInclude });
-  response.json(serializeRentRequest(updated, false));
+  await closeCase(item, user, { reason: "Withdrawn by the renter", byRenter: true, request });
+  response.json(serializeRentRequest(await prisma.rentRequest.findUniqueOrThrow({ where: { id: item.id }, include: requestInclude }), false));
 });
 
 tenanciesRouter.post("/rent-requests/:id/decision", requireAuth, requireStaff, async (request, response) => {
@@ -202,10 +222,15 @@ tenanciesRouter.post("/rent-requests/:id/decision", requireAuth, requireStaff, a
       createdById: staff.id,
       approvedRequestId: item.id,
     });
-    await prisma.rentRequest.update({ where: { id: item.id }, data: { status: "Approved", decidedById: staff.id, decidedAt: new Date() } });
+    await prisma.rentRequest.update({ where: { id: item.id }, data: { status: "Approved", stage: "Completed", completedAt: new Date(), reservedUntil: null, lastActivityAt: new Date(), decidedById: staff.id, decidedAt: new Date() } });
     await writeAudit({ request, actorId: staff.id, action: "rent_request.approve", entity: "RentRequest", entityId: item.id, after: { tenancyId: tenancy.id } });
   } else {
-    await prisma.rentRequest.update({ where: { id: item.id }, data: { status: "Rejected", decidedById: staff.id, decidedAt: new Date(), decisionNote: decision.note ?? null } });
+    // An advance the renter paid must be refunded (or kept on purpose, using the case screen) before the request is closed.
+    const paid = await prisma.casePayment.findMany({ where: { caseId: item.id }, select: { kind: true, amount: true } });
+    const held = paid.reduce((total, p) => total + (p.kind === "advance" ? Number(p.amount) : -Number(p.amount)), 0);
+    if (held > 0) throw conflict("This renter paid an advance that is still held. Record the refund on the case first");
+    await releaseHold(item);
+    await prisma.rentRequest.update({ where: { id: item.id }, data: { status: "Rejected", stage: "Closed", closedReason: decision.note ?? "Not approved", lastActivityAt: new Date(), decidedById: staff.id, decidedAt: new Date(), decisionNote: decision.note ?? null } });
     await writeAudit({ request, actorId: staff.id, action: "rent_request.reject", entity: "RentRequest", entityId: item.id, after: { note: decision.note } });
     await notifyUser({
       userId: item.userId,

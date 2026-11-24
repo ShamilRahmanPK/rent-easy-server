@@ -13,13 +13,16 @@ import { photosOf, serializeUnit } from "../../lib/propertySerializers.js";
 import { AMENITIES } from "../../lib/validation.js";
 import { buildListingWhere, listingQuerySchema, publiclyVisible } from "../../services/listingSearch.js";
 import { publicLimiter } from "../../middleware/rateLimit.js";
+import { getDealSettings } from "../../services/deals.js";
 import { getCurrency } from "../../services/settings.js";
 
 const publicRouter = Router();
 publicRouter.use(publicLimiter);
 
 publicRouter.get("/config", async (_request, response) => {
-  response.json({ currency: await getCurrency() });
+  const deals = await getDealSettings();
+  // What a renter is told about holding a home.
+  response.json({ currency: await getCurrency(), advanceMonths: deals.advanceMonths, holdDays: deals.holdDays });
 });
 
 // Values the search screen needs to build its filters.

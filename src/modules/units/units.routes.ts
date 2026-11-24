@@ -147,11 +147,13 @@ unitsRouter.patch("/units/:id", requireAuth, async (request, response) => {
 
 // Occupied is set only by a tenancy; owners and admins can switch between Vacant and Under maintenance.
 unitsRouter.patch("/units/:id/status", requireAuth, async (request, response) => {
+  // (a reserved home is released by RentEasy when the deal ends or the hold runs out)
   const user = currentUser(request);
   const unit = await loadManageableUnit(user, routeParam(request, "id"));
   const { status } = statusSchema.parse(request.body);
 
   if (unit.status === "Occupied") throw conflict("The unit has an active tenancy. End the tenancy first.");
+  if (unit.status === "Reserved") throw conflict("This home is reserved for a renter. RentEasy releases it when the deal ends or the hold runs out");
   if (unit.status === status) throw conflict(`The unit is already ${status}`);
 
   const updated = await prisma.unit.update({ where: { id: unit.id }, data: { status }, include: { files: true } });

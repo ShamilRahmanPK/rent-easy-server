@@ -9,6 +9,7 @@ import type { Prisma } from "@prisma/client";
 import { currentUser, requireAuth, requireSuperAdmin } from "../../middleware/auth.js";
 import { sendTestEmail } from "../../services/mailer.js";
 import { TEMPLATES } from "../../services/mailTemplates.js";
+import { getDealSettings, saveDealSettings } from "../../services/deals.js";
 import { getCurrency, getEmailSettings, publicEmailSettings, saveEmailSettings, setSetting } from "../../services/settings.js";
 
 const settingsRouter = Router();
@@ -162,6 +163,29 @@ settingsRouter.post("/mail-log/:id/retry", async (request, response) => {
   const updated = await prisma.mailJob.update({ where: { id: job.id }, data: { status: "Queued", attempts: 0, lastError: null, runAt: new Date() }, select: { id: true, status: true } });
   await writeAudit({ request, actorId: currentUser(request).id, action: "mail.retry", entity: "MailJob", entityId: job.id });
   response.json(updated);
+});
+
+// ───────────── How deals work: the advance, the hold and the service fee ─────────────
+
+const dealsSchema = z.object({
+  serviceFeeMode: z.enum(["fixed", "percent"]),
+  serviceFeeValue: z.coerce.number().min(0).max(1_000_000),
+  advanceMonths: z.coerce.number().min(0).max(6),
+  holdDays: z.coerce.number().int().min(1).max(14),
+  ownerAnswerDays: z.coerce.number().int().min(1).max(14),
+});
+
+settingsRouter.get("/deals", async (_request, response) => {
+  response.json(await getDealSettings());
+});
+
+settingsRouter.put("/deals", async (request, response) => {
+  const input = dealsSchema.parse(request.body);
+  if (input.serviceFeeMode === "percent" && input.serviceFeeValue > 100) throw badRequest("A percentage cannot be more than 100");
+  const before = await getDealSettings();
+  const saved = await saveDealSettings(input);
+  await writeAudit({ request, actorId: currentUser(request).id, action: "settings.deals", entity: "SystemSetting", entityId: "deals", before, after: saved });
+  response.json(saved);
 });
 
 export default settingsRouter;

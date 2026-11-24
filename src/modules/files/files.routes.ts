@@ -13,7 +13,7 @@ filesRouter.use(requireAuth);
 async function loadAccessibleFile(user: AuthUser, fileId: string) {
   const asset = await prisma.fileAsset.findUnique({
     where: { id: fileId },
-    include: { maintenance: { select: { reportedById: true, tenancy: { select: { tenantId: true } }, unit: { select: { property: { select: { ownerId: true } } } } } }, transfer: { select: { fromOwnerId: true, toUserId: true, initiatedById: true } }, property: { select: { ownerId: true, submittedAt: true, approvalStatus: true, listingStatus: true } }, unit: { select: { property: { select: { ownerId: true, approvalStatus: true, listingStatus: true } } } } },
+    include: { caseMessage: { select: { thread: true, case: { select: { userId: true, offeredAt: true, unit: { select: { property: { select: { ownerId: true } } } } } } } }, payment: { select: { case: { select: { userId: true } } } }, maintenance: { select: { reportedById: true, tenancy: { select: { tenantId: true } }, unit: { select: { property: { select: { ownerId: true } } } } } }, transfer: { select: { fromOwnerId: true, toUserId: true, initiatedById: true } }, property: { select: { ownerId: true, submittedAt: true, approvalStatus: true, listingStatus: true } }, unit: { select: { property: { select: { ownerId: true, approvalStatus: true, listingStatus: true } } } } },
   });
   if (!asset) throw notFound("File not found");
 
@@ -24,6 +24,18 @@ async function loadAccessibleFile(user: AuthUser, fileId: string) {
     return asset;
   }
 
+  // Files in a rental case: the renter and the team see the renter's conversation, the owner and the team see the owner's.
+  if (asset.caseMessage) {
+    const { thread, case: rentalCase } = asset.caseMessage;
+    const allowed = thread === "renter" ? rentalCase.userId === user.id : thread === "owner" ? Boolean(rentalCase.offeredAt) && rentalCase.unit.property.ownerId === user.id : false;
+    if (!isStaff(user) && !allowed) throw notFound("File not found");
+    return asset;
+  }
+  // A receipt is for the renter who paid and the team.
+  if (asset.payment) {
+    if (!isStaff(user) && asset.payment.case.userId !== user.id) throw notFound("File not found");
+    return asset;
+  }
   // Photos of a problem are for the tenant, the owner of the home and the team.
   if (asset.maintenance) {
     const people = [asset.maintenance.reportedById, asset.maintenance.tenancy.tenantId, asset.maintenance.unit.property.ownerId];
@@ -62,6 +74,7 @@ filesRouter.delete("/:id", async (request, response) => {
   if (asset.kind === "avatar" || asset.kind === "id_document") throw badRequest("Upload a new file to replace this one");
   if (asset.kind === "transfer_document") throw badRequest("Proof for an ownership transfer cannot be deleted");
   if (asset.kind === "maintenance_photo") throw badRequest("Photos on a maintenance request stay with it");
+  if (asset.kind === "case_file" || asset.kind === "payment_receipt") throw badRequest("Files on a rental case stay with it");
 
   const siblingScope = asset.propertyId ? { propertyId: asset.propertyId } : { unitId: asset.unitId };
   const siblings = await prisma.fileAsset.count({ where: { ...siblingScope, kind: asset.kind, id: { not: asset.id } } });

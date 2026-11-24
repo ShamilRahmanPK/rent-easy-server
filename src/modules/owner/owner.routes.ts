@@ -15,11 +15,13 @@ const listSchema = paginationSchema.extend({
   propertyId: z.string().max(50).optional(),
 });
 
-// Renters ask through RentEasy, so an owner sees who is interested and what they wrote, never their contact details.
+// Offers from RentEasy: renters the team has checked and wants to introduce. The owner sees a short name and a summary, never contact details.
 ownerRouter.get("/requests", async (request, response) => {
   const user = currentUser(request);
   const { page, pageSize, status, propertyId } = listSchema.parse(request.query);
   const where: Prisma.RentRequestWhereInput = {
+    // Only requests RentEasy has passed on to the owner. Until then the team is talking to the renter.
+    offeredAt: { not: null },
     unit: { property: { ownerId: user.id, ...(propertyId ? { id: propertyId } : {}) } },
     ...(status ? { status } : {}),
   };
@@ -37,13 +39,18 @@ ownerRouter.get("/requests", async (request, response) => {
       rows.map((row) => ({
         id: row.id,
         status: row.status,
-        message: row.message,
+        stage: row.stage,
+        decision: row.ownerDecision,
+        awaitingYou: row.status === "Pending" && row.stage === "OfferedToOwner",
+        offeredAt: row.offeredAt,
+        moveInDate: (row.offerMoveIn ?? row.moveInDate)?.toISOString().slice(0, 10) ?? null,
+        message: null,
         createdAt: row.createdAt,
         decidedAt: row.decidedAt,
         unit: { id: row.unit.id, code: formatUnitCode(row.unit.unitSerial), unitNumber: row.unit.unitNumber, monthlyRent: Number(row.unit.monthlyRent) },
         property: { id: row.unit.property.id, code: formatPropertyCode(row.unit.property.propertyNumber), name: row.unit.property.name },
         requester: {
-          fullName: row.user.fullName,
+          fullName: ((parts) => (parts.length > 1 ? `${parts[0]} ${parts[parts.length - 1][0]}.` : parts[0]))(row.user.fullName.trim().split(/\s+/)),
           memberSince: row.user.createdAt,
           verified: Boolean(row.user.emailVerified && row.user.idType && row.user.idNumber && row.user.idDocumentFileId),
         },
@@ -63,7 +70,7 @@ ownerRouter.get("/summary", async (request, response) => {
   const unitIds = units.map((unit) => unit.id);
 
   const [requests, openMaintenance, tenancies] = await Promise.all([
-    unitIds.length > 0 ? prisma.rentRequest.groupBy({ by: ["unitId", "status"], where: { unitId: { in: unitIds } }, _count: { _all: true } }) : [],
+    unitIds.length > 0 ? prisma.rentRequest.groupBy({ by: ["unitId", "status", "stage"], where: { unitId: { in: unitIds }, offeredAt: { not: null } }, _count: { _all: true } }) : [],
     unitIds.length > 0 ? prisma.maintenanceRequest.groupBy({ by: ["unitId"], where: { unitId: { in: unitIds }, status: { in: ["Open", "Acknowledged", "InProgress"] } }, _count: { _all: true } }) : [],
     prisma.tenancy.count({ where: { status: "Active", unit: { property: { ownerId: user.id } } } }),
   ]);
@@ -74,7 +81,7 @@ ownerRouter.get("/summary", async (request, response) => {
     const propertyId = propertyOf.get(row.unitId);
     if (!propertyId) continue;
     slot(propertyId).totalRequests += row._count._all;
-    if (row.status === "Pending") slot(propertyId).pendingRequests += row._count._all;
+    if (row.status === "Pending" && row.stage === "OfferedToOwner") slot(propertyId).pendingRequests += row._count._all;
   }
   for (const row of openMaintenance) {
     const propertyId = propertyOf.get(row.unitId);

@@ -232,6 +232,15 @@ export const TEMPLATES: Record<string, TemplateDefinition> = {
       paragraph("{{details}}") +
       button("Open the lease agreement", "{{link}}"),
   },
+  case_update: {
+    essential: true,
+    placeholders: ["name", "headline", "details", "link"],
+    subject: "{{headline}}",
+    body:
+      paragraph("Hello {{name}},") +
+      paragraph("{{details}}") +
+      button("Open your request", "{{link}}"),
+  },
   test_email: {
     essential: true,
     placeholders: [],

@@ -22,7 +22,13 @@ export async function createTenancy(input: CreateTenancyInput) {
   if (unit.property.approvalStatus !== "Approved" || unit.property.listingStatus === "Archived") {
     throw conflict("The property is not approved or is archived");
   }
-  if (unit.status !== "Vacant") throw conflict(`The unit is ${unit.status === "Occupied" ? "already occupied" : "under maintenance"}`);
+  // A reserved home can only be rented to the case that holds the reservation.
+  const holdsReservation = unit.status === "Reserved" && input.approvedRequestId
+    ? (await prisma.rentRequest.findUnique({ where: { id: input.approvedRequestId }, select: { unitId: true, reservedUntil: true } }))?.reservedUntil != null
+    : false;
+  if (unit.status !== "Vacant" && !holdsReservation) {
+    throw conflict(`The unit is ${unit.status === "Occupied" ? "already occupied" : unit.status === "Reserved" ? "reserved for another renter" : "under maintenance"}`);
+  }
 
   const tenant = await prisma.user.findUnique({ where: { id: input.tenantId } });
   if (!tenant) throw notFound("Tenant not found");
@@ -43,7 +49,7 @@ export async function createTenancy(input: CreateTenancyInput) {
       roleAdded = await grantRole(tx, tenant.id, "tenant");
       await tx.rentRequest.updateMany({
         where: { unitId: unit.id, status: "Pending", ...(input.approvedRequestId ? { id: { not: input.approvedRequestId } } : {}) },
-        data: { status: "Cancelled", decisionNote: "The unit was rented to someone else", decidedAt: new Date(), decidedById: input.createdById },
+        data: { status: "Cancelled", stage: "Closed", closedReason: "The home was rented to someone else", decisionNote: "The unit was rented to someone else", decidedAt: new Date(), decidedById: input.createdById, reservedUntil: null },
       });
       return created;
     });
