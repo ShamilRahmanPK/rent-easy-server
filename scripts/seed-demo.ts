@@ -422,6 +422,7 @@ async function main() {
     prisma.rentRequest.create({
       data: {
         unitId: unitIds[unitKey], userId, message: note(message), status, createdAt: daysAgo(ageDays),
+        stage: status === "Approved" ? "Completed" : status === "Pending" ? "Submitted" : "Closed", ...(status === "Approved" ? { completedAt: daysAgo(ageDays - 1) } : {}), lastActivityAt: daysAgo(ageDays),
         decidedById: status === "Approved" || status === "Rejected" ? admin.id : null,
         decidedAt: status === "Approved" || status === "Rejected" ? daysAgo(ageDays - 1) : null, decisionNote: decisionNote ?? null,
       },

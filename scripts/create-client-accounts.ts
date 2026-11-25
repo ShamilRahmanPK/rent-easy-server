@@ -7,7 +7,8 @@ import { PrismaClient, type Role } from "@prisma/client";
 // Creates one ready-to-use account for each kind of person, so a client can try the live site:
 //   renter, owner, tenant, admin and super admin.
 // The owner gets a small listed property, the tenant rents one of its units, and the renter has one request waiting.
-// The renter also has a saved home and search, the tenant has a problem report being handled and a lease to sign,
+// The renter also has a saved home and search, a request being handled by the team (the owner has an offer to answer),
+// the tenant has a problem report being handled and a lease to sign,
 // so every account has something real to look at.
 //
 //   DATABASE_URL=... SEED_SUPER_ADMIN_EMAIL=... SEED_SUPER_ADMIN_PASSWORD=... DEMO_SITE_URL=https://renteasy.ph \
@@ -138,6 +139,35 @@ async function main() {
   }
   if (!(await prisma.rentRequest.findFirst({ where: { unitId: asked.id, userId: renterId } }))) {
     await prisma.rentRequest.create({ data: { unitId: asked.id, userId: renterId, message: "Hello, I would like to rent this unit from next month. Is it still available?", status: "Pending" } });
+  }
+  // The renter's request is a case already in progress: the team looked after it, the renter confirmed, and the owner has an offer to answer.
+  const demoCase = await prisma.rentRequest.findFirstOrThrow({ where: { unitId: asked.id, userId: renterId } });
+  if (demoCase.status === "Pending" && (await prisma.caseMessage.count({ where: { caseId: demoCase.id } })) === 0) {
+    const guestAdminId = accounts.get("admin")!.id;
+    const now = new Date();
+    const moveIn = dateOnly(new Date(now.getTime() + 30 * DAY));
+    await prisma.rentRequest.update({
+      where: { id: demoCase.id },
+      data: {
+        stage: "OfferedToOwner", assignedAdminId: guestAdminId, moveInDate: moveIn, occupants: 2, hasPets: false, occupation: "Nurse", leaseMonths: 12,
+        renterConfirmedAt: now, offeredAt: now, offerRent: asked.monthlyRent, offerMoveIn: moveIn, offerLeaseMonths: 12, offerNote: "Nurse, steady income, no pets.", lastActivityAt: now,
+      },
+    });
+    const say = (thread: "renter" | "owner" | "internal", kind: "renter" | "owner" | "team" | "system", authorId: string | null, body: string, minutesAgo: number) =>
+      ({ caseId: demoCase.id, thread, authorKind: kind, authorId, body, createdAt: new Date(now.getTime() - minutesAgo * 60_000) });
+    await prisma.caseMessage.createMany({
+      data: [
+        say("renter", "renter", renterId, demoCase.message ?? "Hello, I would like to rent this unit from next month. Is it still available?", 300),
+        say("renter", "system", null, "Thank you. We received your request. A member of the RentEasy team will take it, and may ask you a few questions here. You do not need to contact the owner.", 299),
+        say("renter", "system", null, "Guest is looking after your request. We may ask you a few questions here, and we will tell you every step.", 240),
+        say("renter", "team", guestAdminId, "Hello! Thank you for your interest. Can you tell me your move-in date and how many people will live there?", 235),
+        say("renter", "renter", renterId, "Hi! I would like to move in next month. It will be two of us, and I work as a nurse.", 200),
+        say("renter", "system", null, "Thank you. You confirmed that you want this home. The RentEasy team will now speak to the owner and keep you updated here.", 150),
+        say("renter", "system", null, "We have told the owner and are waiting for their answer. We will update you here.", 120),
+        say("owner", "system", null, "RentEasy has a verified renter for your unit 201: moving in next month, 12-month lease, at PHP 32,000 a month. Nurse, steady income, no pets. Please accept or decline, and write here if you have a question.", 120),
+        say("internal", "team", guestAdminId, "ID checked. Employer confirmed by phone. Looks genuine.", 140),
+      ],
+    });
   }
   for (const [kind, role] of [["owner", "owner"], ["tenant", "tenant"]] as const) {
     await prisma.userRole.upsert({ where: { userId_role: { userId: accounts.get(kind)!.id, role } }, create: { userId: accounts.get(kind)!.id, role }, update: {} });
