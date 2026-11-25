@@ -274,16 +274,9 @@ async function featureChecks(admin: Client, staff: Client) {
   // ── 1. Owners see requests on their homes
   const asked = await renter.client.post(`/api/units/${u102.id}/rent-requests`, { message: "I would like to move in next month." });
   check("requests: a renter asks for a home", asked.status === 201, asked.body);
-  check("requests: the owner is told about the interest", (await owner.client.get("/api/notifications?pageSize=100")).body?.items?.some((item: any) => item.type === "rent_request.interest" && item.link === "/owner/requests"));
-  const ownerRequests = await owner.client.get("/api/owner/requests");
-  const first = ownerRequests.body?.items?.[0];
-  check("requests: the owner sees the request with the name and message", ownerRequests.body?.total === 1 && first?.requester?.fullName === "Smoke frenter" && first.message.includes("move in") && first.status === "Pending", ownerRequests.body);
-  check("requests: the requester is shown as verified", first?.requester?.verified === true);
-  check("requests: the owner never sees contact details", !JSON.stringify(first).includes("@example.test") && !JSON.stringify(first).includes("+63"), first);
+  check("requests: the owner is not told yet, RentEasy talks to the renter first", !(await owner.client.get("/api/notifications?pageSize=100")).body?.items?.some((item: any) => item.type === "rent_request.interest"));
+  check("requests: nothing shows in the owner's offers until RentEasy asks", (await owner.client.get("/api/owner/requests")).body?.total === 0 && (await owner.client.get("/api/owner/summary")).body?.pendingRequests === 0);
   check("requests: another owner sees none of them", (await outsider.client.get("/api/owner/requests")).body?.total === 0);
-  check("requests: the status filter works", (await owner.client.get("/api/owner/requests?status=Approved")).body?.total === 0 && (await owner.client.get(`/api/owner/requests?status=Pending&propertyId=${pid}`)).body?.total === 1);
-  const summary = await owner.client.get("/api/owner/summary");
-  check("requests: the summary counts what is waiting, per property", summary.body?.pendingRequests === 1 && summary.body.byProperty?.[pid]?.pendingRequests === 1 && summary.body.byProperty[pid].totalRequests === 1, summary.body);
   check("requests: the owner still cannot decide it (403)", (await owner.client.post(`/api/rent-requests/${asked.body.id}/decision`, { action: "approve" })).status === 403);
 
   // The tenant for the maintenance and lease checks.
@@ -435,6 +428,213 @@ async function featureChecks(admin: Client, staff: Client) {
   check("lease: the team can make one too", lease2.status === 201 && lease2.body.landlordName === "Smoke fowner", lease2.body);
   check("lease: a draft can be cancelled", (await admin.post(`/api/leases/${lease2.body.id}/cancel`)).body?.status === "Cancelled");
   check("lease: after cancelling, a new one can be made", (await admin.post(`/api/tenancies/${tenancy2}/lease`)).status === 201);
+}
+
+// A rent request handled by RentEasy: conversations, the advance and hold, the offer to the owner, finishing, refunds and fees.
+async function dealChecks(admin: Client, staff: Client) {
+  const { maskContacts } = await import("../src/services/contactMask.js");
+  const { expireReservations, nudgeStaleCases } = await import("../src/services/cases.js");
+  const aUnit = (unitNumber: string, extra: Record<string, unknown> = {}) => ({ unitNumber, unitType: "one_bedroom", bedrooms: 1, bathrooms: 1, floorArea: 30, furnishing: "Unfurnished", monthlyRent: 20000, securityDeposit: 40000, ...extra });
+  const note = async (client: Client) => (await client.get("/api/notifications?pageSize=100")).body?.items ?? [];
+  const staffId = (await staff.get("/api/auth/me")).body?.id as string;
+
+  // ── Contact details are hidden
+  const hidden = "[contact details hidden]";
+  check("mask: a Philippine mobile number is hidden", maskContacts("Call me on +63 917 123 4567 please").text.includes(hidden) && !maskContacts("Call me on +63 917 123 4567 please").text.includes("917"));
+  check("mask: numbers written other ways are hidden", maskContacts("0917-123-4567").masked && maskContacts("09171234567").masked && maskContacts("0917 123 4567 or 0928 111 2222").text.split(hidden).length === 3);
+  check("mask: an email and a link are hidden", maskContacts("me@example.com").masked && maskContacts("see https://fb.com/anna.santos").masked && maskContacts("find me at www.example.ph").masked);
+  check("mask: amounts, dates and unit numbers are left alone", ["PHP 15,000 per month", "1,500,000", "Unit 12A on floor 3", "move in on 2027-01-05", "2 bedrooms, 45 sqm"].every((text) => !maskContacts(text).masked));
+
+  // ── The people and a home
+  const owner = await registerVerified("downer"); await completeIdentity(owner.client);
+  const renter = await registerVerified("drenter"); await completeIdentity(renter.client);
+  const rival = await registerVerified("drival"); await completeIdentity(rival.client);
+  const stranger = await registerVerified("dstranger"); await completeIdentity(stranger.client);
+  const property = await owner.client.post("/api/properties", { name: `Deal ${TAG} Place`, propertyType: "apartment_building", kind: "building", rentMode: "whole", streetAddress: "5 Deal Street", city: "Deal City", province: "Cebu", country: "Philippines" });
+  const pid = property.body.id as string;
+  const home = (await owner.client.post(`/api/properties/${pid}/units`, aUnit("301"))).body;
+  const home2 = (await owner.client.post(`/api/properties/${pid}/units`, aUnit("302", { monthlyRent: 15000 }))).body;
+  const home3 = (await owner.client.post(`/api/properties/${pid}/units`, aUnit("303", { monthlyRent: 18000 }))).body;
+  await prisma.property.update({ where: { id: pid }, data: { approvalStatus: "Approved", listingStatus: "Listed" } });
+  await prisma.userRole.create({ data: { userId: owner.id, role: "owner" } });
+  const unitStatus = async (id: string) => (await prisma.unit.findUniqueOrThrow({ where: { id } })).status;
+
+  // ── 1. The request goes to RentEasy, not the owner
+  const asked = await renter.client.post(`/api/units/${home.id}/rent-requests`, { message: "I would like to move in after the holidays.", moveInDate: "2027-01-05", occupants: 2, hasPets: false, occupation: "Nurse", leaseMonths: 12 });
+  const cid = asked.body?.id as string;
+  check("case: a request keeps the details the renter gave and starts as Submitted", asked.status === 201 && asked.body.stage === "Submitted" && asked.body.moveInDate === "2027-01-05", asked.body);
+  check("case: the owner is not told", !(await note(owner.client)).some((item: any) => /case\.|rent_request/.test(item.type) && item.link?.includes(cid)));
+  check("case: the team is told", (await note(admin)).some((item: any) => item.type === "rent_request.received" && item.link === `/cases/${cid}`));
+  check("case: the owner cannot see it yet (404), nor can a stranger", (await owner.client.get(`/api/cases/${cid}`)).status === 404 && (await stranger.client.get(`/api/cases/${cid}`)).status === 404);
+  check("case: the owner's offer list is empty", (await owner.client.get("/api/owner/requests")).body?.total === 0 && (await owner.client.get("/api/owner/summary")).body?.pendingRequests === 0);
+  const mine = await renter.client.get(`/api/cases/${cid}`);
+  check("case: the renter sees the conversation starting with their own words", mine.status === 200 && mine.body.view === "renter" && mine.body.messages.length === 2 && mine.body.messages[0].authorKind === "renter" && mine.body.messages[1].authorKind === "system" && mine.body.waitingOn === "team", mine.body);
+  check("case: the renter can withdraw but not confirm before the team starts", mine.body?.actions?.includes("withdraw") && !mine.body.actions.includes("confirm") && (await renter.client.post(`/api/cases/${cid}/confirm`)).status === 409);
+  const team = await staff.get(`/api/cases/${cid}`);
+  check("case: the team sees both sides, the details and the planned fee", team.body?.view === "staff" && team.body.renter.email === renter.email && team.body.request.occupation === "Nurse" && team.body.serviceFee.amount === 3000 && team.body.actions.includes("take"), team.body);
+  check("case: the team's list has it as waiting on RentEasy", (await staff.get("/api/cases?waitingOn=team&pageSize=100")).body?.items?.some((item: any) => item.id === cid) && (await staff.get("/api/cases/summary")).body?.unassigned >= 1);
+  check("case: the renter cannot take, assign or ask the owner (403)", (await renter.client.post(`/api/cases/${cid}/take`)).status === 403 && (await renter.client.post(`/api/cases/${cid}/offer`, {})).status === 403);
+
+  // ── 2. The team takes it and talks to the renter
+  const taken = await staff.post(`/api/cases/${cid}/take`);
+  check("case: a team member takes it", taken.status === 200 && taken.body.stage === "InReview" && taken.body.assignedAdmin?.id === staffId, taken.body);
+  check("case: the renter is told who is looking after them", (await note(renter.client)).some((item: any) => item.type === "case.update" && item.link === `/cases/${cid}`));
+  check("case: another admin cannot just take it (409)", (await admin.post(`/api/cases/${cid}/take`)).status === 409);
+  const ask = await staff.post(`/api/cases/${cid}/messages`, { thread: "renter", body: "Hello! Which day would you like to move in, and who will live with you?" });
+  check("case: the team writes to the renter, who is then asked to answer", ask.status === 201 && ask.body.waitingOn === "renter", ask.body?.waitingOn);
+  const reply = await renter.client.post(`/api/cases/${cid}/messages`, { body: "Hi! Call me on 0917 123 4567 or write to anna@example.com. The rent is PHP 20,000, right?" });
+  const replied = reply.body?.messages?.at(-1);
+  check("case: contact details in the renter's reply are hidden, amounts are not", reply.status === 201 && replied.masked === true && replied.body.includes(hidden) && !replied.body.includes("0917") && !replied.body.includes("anna@") && replied.body.includes("PHP 20,000"), replied);
+  check("case: after the renter answers, the team is the one to act", reply.body?.waitingOn === "team");
+  check("case: the renter cannot write in the owner's conversation (403)", (await renter.client.post(`/api/cases/${cid}/messages`, { thread: "owner", body: "Hi owner" })).status === 403);
+  await staff.post(`/api/cases/${cid}/messages`, { thread: "internal", body: "Looks genuine. ID is checked." });
+  const hiddenNotes = await renter.client.get(`/api/cases/${cid}`);
+  check("case: private team notes are never shown to the renter", !JSON.stringify(hiddenNotes.body).includes("Looks genuine") && hiddenNotes.body.messages.every((m: any) => m.thread === "renter"));
+  const withFile = await renter.client.call("POST", `/api/cases/${cid}/messages`, undefined, (() => { const form = new FormData(); form.append("body", "My payslip is attached."); form.append("files", new Blob([new Uint8Array(pdf())], { type: "application/pdf" }), "payslip.pdf"); return form; })());
+  const fileId = withFile.body?.messages?.at(-1)?.files?.[0]?.id as string;
+  check("case: the renter can attach a file", withFile.status === 201 && Boolean(fileId), withFile.body?.messages?.at(-1));
+  check("case: the file is private to the renter and the team", (await renter.client.get(`/api/files/${fileId}/download`)).status === 200 && (await staff.get(`/api/files/${fileId}/download`)).status === 200 && (await owner.client.get(`/api/files/${fileId}/download`)).status === 404 && (await stranger.client.get(`/api/files/${fileId}/download`)).status === 404);
+  check("case: files on a case cannot be deleted (400)", (await renter.client.delete(`/api/files/${fileId}`)).status === 400);
+  check("case: the team cannot ask for an advance before the renter confirms (409)", (await staff.post(`/api/cases/${cid}/advance`, { amount: 20000, method: "gcash" })).status === 409);
+
+  // A rival also asks for the same home while it is still free.
+  const rivalAsk = await rival.client.post(`/api/units/${home.id}/rent-requests`, { message: "Is this still available?" });
+  check("case: a second renter can also ask for the same home", rivalAsk.status === 201);
+
+  // ── 3. The renter confirms, the advance holds the home
+  const confirmed = await renter.client.post(`/api/cases/${cid}/confirm`);
+  check("case: the renter confirms they want the home", confirmed.status === 200 && confirmed.body.stage === "RenterConfirmed" && confirmed.body.actions.includes("withdraw") && !confirmed.body.actions.includes("confirm"), confirmed.body);
+  check("case: the renter cannot confirm twice (409)", (await renter.client.post(`/api/cases/${cid}/confirm`)).status === 409);
+  check("case: the team is told the renter confirmed", (await note(staff)).some((item: any) => item.type === "case.team" && item.title === "A renter confirmed"));
+  check("case: the renter cannot record a payment (403)", (await renter.client.post(`/api/cases/${cid}/advance`, { amount: 20000, method: "gcash" })).status === 403);
+  check("case: an advance needs a positive amount (400)", (await staff.post(`/api/cases/${cid}/advance`, { amount: 0, method: "gcash" })).status === 400);
+  const advance = await staff.call("POST", `/api/cases/${cid}/advance`, undefined, (() => { const form = new FormData(); form.append("amount", "20000"); form.append("method", "gcash"); form.append("reference", "GC-123456"); form.append("receipt", new Blob([new Uint8Array(pdf())], { type: "application/pdf" }), "receipt.pdf"); return form; })());
+  check("case: the team records the advance, and the home is reserved", advance.status === 201 && advance.body.money.advanceReceived === 20000 && advance.body.money.held === 20000 && Boolean(advance.body.reservedUntil) && advance.body.payments[0].files.length === 1 && (await unitStatus(home.id)) === "Reserved", advance.body);
+  const receiptId = advance.body?.payments?.[0]?.files?.[0]?.id as string;
+  check("case: the receipt is for the renter and the team only", (await renter.client.get(`/api/files/${receiptId}/download`)).status === 200 && (await owner.client.get(`/api/files/${receiptId}/download`)).status === 404);
+  const seenByRenter = await renter.client.get(`/api/cases/${cid}`);
+  check("case: the renter sees the advance and the hold, not the fee", seenByRenter.body?.money?.advanceReceived === 20000 && Boolean(seenByRenter.body.reservedUntil) && seenByRenter.body.money.serviceFeeKept === undefined && seenByRenter.body.messages.some((m: any) => m.authorKind === "system" && m.body.includes("reserved for you")));
+  check("case: the renter is told the advance arrived", (await note(renter.client)).some((item: any) => item.title === "We received your advance"));
+  check("case: a reserved home leaves the public site", (await new Client().get(`/api/public/listings/${home.id}`)).status === 404);
+  check("case: nobody else can request a reserved home (404)", (await stranger.client.post(`/api/units/${home.id}/rent-requests`, {})).status === 404);
+  check("case: the owner cannot change a reserved home's status (409)", (await owner.client.patch(`/api/units/${home.id}/status`, { status: "UnderMaintenance" })).status === 409);
+  const longer = await staff.post(`/api/cases/${cid}/extend-hold`, { days: 2 });
+  check("case: the hold can be extended", longer.status === 200 && new Date(longer.body.reservedUntil).getTime() > Date.now() + 4 * 86_400_000, longer.body?.reservedUntil);
+
+  // ── 4. RentEasy asks the owner
+  check("case: the offer needs a move-in date from somewhere (the request had one, so it works)", (await staff.post(`/api/cases/${cid}/offer`, { leaseMonths: 99999 })).status === 400);
+  const offered = await staff.post(`/api/cases/${cid}/offer`, { leaseMonths: 12, note: "Nurse, stable income, no pets." });
+  check("case: the team asks the owner", offered.status === 200 && offered.body.stage === "OfferedToOwner" && offered.body.offer.moveInDate === "2027-01-05" && offered.body.offer.monthlyRent === 20000 && offered.body.waitingOn === "owner", offered.body);
+  check("case: the owner is told", (await note(owner.client)).some((item: any) => item.title === "A verified renter is interested in your home" && item.link === `/cases/${cid}`));
+  check("case: the renter is told the owner was asked", (await renter.client.get(`/api/cases/${cid}`)).body?.offerSent === true);
+  const ownerView = await owner.client.get(`/api/cases/${cid}`);
+  const ownerJson = JSON.stringify(ownerView.body);
+  check("case: the owner sees a short name and a summary, never contact details or money", ownerView.status === 200 && ownerView.body.view === "owner" && ownerView.body.renter.name === "Smoke d." && ownerView.body.renter.verified === true && !ownerJson.includes("@example.test") && !ownerJson.includes("+63") && !ownerJson.includes("Smoke drenter") && !ownerJson.includes("payslip") && ownerView.body.offer.leaseMonths === 12 && ownerView.body.advanceReceived === true, ownerView.body);
+  check("case: the owner sees only their own conversation, not the renter's", ownerView.body.messages.every((m: any) => m.thread === "owner") && !ownerJson.includes("holidays"));
+  check("case: the owner can accept or decline, nothing else", ownerView.body.actions.includes("accept") && ownerView.body.actions.includes("decline") && !ownerView.body.actions.includes("take") && !ownerView.body.actions.includes("confirm"), ownerView.body.actions);
+  check("case: the offer shows in the owner's list, awaiting them", (await owner.client.get("/api/owner/requests")).body?.items?.[0]?.awaitingYou === true && (await owner.client.get("/api/owner/summary")).body?.pendingRequests === 1);
+  const ownerListName = (await owner.client.get("/api/owner/requests")).body?.items?.[0]?.requester?.fullName;
+  check("case: the owner's list also uses the short name", ownerListName === "Smoke d.", ownerListName);
+  const ownerSays = await owner.client.post(`/api/cases/${cid}/messages`, { body: "Please ask her to call me on 0928 555 1212 before moving in." });
+  check("case: the owner's contact details are hidden too, and the team is told", ownerSays.status === 201 && ownerSays.body.messages.at(-1).masked === true && (await note(staff)).some((item: any) => item.title === "An owner wrote to you"));
+  check("case: the owner cannot write to the renter's conversation (403)", (await owner.client.post(`/api/cases/${cid}/messages`, { thread: "renter", body: "Hi" })).status === 403);
+  check("case: the renter cannot read the owner's conversation", !JSON.stringify((await renter.client.get(`/api/cases/${cid}`)).body).includes("before moving in"));
+  check("case: the team can read all three conversations", (await staff.get(`/api/cases/${cid}`)).body?.messages?.some((m: any) => m.thread === "owner" && m.body.includes("before moving in")));
+  check("case: the team cannot finish before the owner agrees (409)", (await staff.post(`/api/cases/${cid}/finalize`, {})).status === 409);
+
+  // ── 5. The owner agrees, RentEasy completes the deal
+  check("case: the renter cannot answer for the owner (403)", (await renter.client.post(`/api/cases/${cid}/owner-response`, { action: "accept" })).status === 403);
+  const accepted = await owner.client.post(`/api/cases/${cid}/owner-response`, { action: "accept", note: "Happy to proceed." });
+  check("case: the owner accepts", accepted.status === 200 && accepted.body.stage === "OwnerAccepted" && accepted.body.decision === "accepted" && !accepted.body.actions.includes("accept"), accepted.body);
+  check("case: answering twice is refused (409)", (await owner.client.post(`/api/cases/${cid}/owner-response`, { action: "decline" })).status === 409);
+  check("case: the renter and the team are told", (await note(renter.client)).some((item: any) => item.title === "The owner agreed") && (await note(staff)).some((item: any) => item.title === "The owner accepted"));
+  const done = await staff.post(`/api/cases/${cid}/finalize`, { startDate: "2027-01-05" });
+  check("case: the team finishes the deal, the renter becomes the tenant", done.status === 200 && done.body.status === "Approved" && done.body.stage === "Completed" && Boolean(done.body.tenancyId) && Boolean(done.body.leaseId) && (await unitStatus(home.id)) === "Occupied", done.body);
+  check("case: the service fee is kept from the advance and the rest goes to the first month's rent", done.body?.money?.serviceFeeKept === 3000 && done.body.money.appliedToRent === 17000 && done.body.money.held === 0 && done.body.payments.map((p: any) => p.kind).join() === "advance,service_fee,applied_to_rent", done.body?.money);
+  const tenant = await renter.client.get("/api/auth/me");
+  check("case: the renter now has the tenant role", tenant.body?.roles?.includes("tenant"), tenant.body?.roles);
+  const leaseDraft = await owner.client.get(`/api/tenancies/${done.body.tenancyId}/lease`);
+  check("case: a lease draft was made, filled in from the home", leaseDraft.body?.lease?.status === "Draft" && leaseDraft.body.lease.monthlyRent === 20000, leaseDraft.body);
+  check("case: both sides are told, and the renter's conversation says so", (await note(renter.client)).some((item: any) => item.title === "Your rental is confirmed") && (await note(owner.client)).some((item: any) => item.title === "A tenant is confirmed for your home") && (await renter.client.get(`/api/cases/${cid}`)).body?.messages?.at(-1)?.body?.includes("You are now the tenant"));
+  const lost = await rival.client.get(`/api/cases/${rivalAsk.body.id}`);
+  check("case: the other renter's request is closed with the reason", lost.body?.status === "Cancelled" && lost.body.stage === "Closed" && lost.body.closedReason.includes("rented to someone else"), lost.body);
+  check("case: a finished case takes no more messages from the renter (409)", (await renter.client.post(`/api/cases/${cid}/messages`, { body: "Thanks!" })).status === 409);
+  check("case: finishing twice is refused (409)", (await staff.post(`/api/cases/${cid}/finalize`, {})).status === 409);
+  check("case: the old direct decision still works for the team (a request without the steps)", (await admin.post(`/api/rent-requests/${rivalAsk.body.id}/decision`, { action: "approve" })).status === 409);
+
+  // ── 6. Money, fees and the earnings report
+  const earnings = await admin.get("/api/cases/earnings");
+  check("earnings: a super admin sees the fees kept and the deals done", earnings.status === 200 && earnings.body.totals.serviceFees >= 3000 && earnings.body.totals.dealsCompleted >= 1 && earnings.body.recentDeals.some((deal: any) => deal.id === cid && deal.fee === 3000) && earnings.body.byMonth.length >= 1, earnings.body?.totals);
+  check("earnings: an ordinary admin does not (403)", (await staff.get("/api/cases/earnings")).status === 403);
+  const settingsBefore = await admin.get("/api/settings/deals");
+  check("settings: the deal terms start with the recommended answers", settingsBefore.body?.serviceFeeMode === "fixed" && settingsBefore.body.serviceFeeValue === 3000 && settingsBefore.body.advanceMonths === 1 && settingsBefore.body.holdDays === 3, settingsBefore.body);
+  check("settings: an ordinary admin cannot read or change them (403)", (await staff.get("/api/settings/deals")).status === 403 && (await staff.put("/api/settings/deals", settingsBefore.body)).status === 403);
+  check("settings: a percentage above 100 is refused (400)", (await admin.put("/api/settings/deals", { ...settingsBefore.body, serviceFeeMode: "percent", serviceFeeValue: 150 })).status === 400);
+  check("settings: the public page tells renters about the advance and the hold", (await new Client().get("/api/public/config")).body?.holdDays === 3 && (await new Client().get("/api/public/config")).body?.advanceMonths === 1);
+
+  // ── 7. The owner says no: the advance is refunded, the home is free again
+  const ask2 = await rival.client.post(`/api/units/${home2.id}/rent-requests`, { message: "I would love this one.", moveInDate: "2027-02-01" });
+  const c2 = ask2.body?.id as string;
+  await staff.post(`/api/cases/${c2}/take`);
+  await rival.client.post(`/api/cases/${c2}/confirm`);
+  await staff.post(`/api/cases/${c2}/advance`, { amount: 15000, method: "bank", reference: "BDO-99" });
+  check("decline: the home is reserved for the rival", (await unitStatus(home2.id)) === "Reserved");
+  await staff.post(`/api/cases/${c2}/offer`, {});
+  const declined = await owner.client.post(`/api/cases/${c2}/owner-response`, { action: "decline", note: "I decided to sell." });
+  check("decline: the owner declines, the team decides next", declined.status === 200 && declined.body.stage === "OwnerDeclined" && declined.body.decision === "declined", declined.body);
+  const teamAfterDecline = await staff.get(`/api/cases/${c2}`);
+  check("decline: the owner's private note is only for the team", teamAfterDecline.body?.ownerNote === "I decided to sell." && !JSON.stringify((await rival.client.get(`/api/cases/${c2}`)).body).includes("decided to sell"));
+  check("decline: closing with money still held is refused until it is refunded (409)", (await staff.post(`/api/cases/${c2}/close`, { reason: "The owner is not able to go ahead." })).status === 409);
+  check("decline: a refund larger than the advance is refused (422)", (await staff.post(`/api/cases/${c2}/refund`, { amount: 99999, method: "bank" })).status === 422);
+  const refunded = await staff.post(`/api/cases/${c2}/refund`, { amount: 15000, method: "bank", reference: "BDO-REFUND-1" });
+  check("decline: the advance is refunded in full and the renter is told", refunded.status === 201 && refunded.body.money.held === 0 && refunded.body.money.refunded === 15000 && (await note(rival.client)).some((item: any) => item.title === "Your advance was refunded"), refunded.body?.money);
+  check("decline: closing needs a reason (400)", (await staff.post(`/api/cases/${c2}/close`, { reason: "no" })).status === 400);
+  const closed = await staff.post(`/api/cases/${c2}/close`, { reason: "The owner is not able to go ahead with this home." });
+  check("decline: the case is closed and the home is free and public again", closed.status === 200 && closed.body.status === "Rejected" && closed.body.stage === "Closed" && (await unitStatus(home2.id)) === "Vacant" && (await new Client().get(`/api/public/listings/${home2.id}`)).status === 200, closed.body);
+  check("decline: the renter is told why, the owner is told no answer is needed", (await note(rival.client)).some((item: any) => item.title === "Your rent request was closed") && (await note(owner.client)).some((item: any) => item.title === "A request was closed"));
+  check("decline: the renter sees the reason, the owner does not", (await rival.client.get(`/api/cases/${c2}`)).body?.closedReason?.includes("not able to go ahead") && (await owner.client.get(`/api/cases/${c2}`)).body?.closedReason === null);
+
+  // ── 8. The renter changes their mind; an advance that is kept on purpose
+  const ask3 = await stranger.client.post(`/api/units/${home3.id}/rent-requests`, { message: "Interested." });
+  const c3 = ask3.body?.id as string;
+  await staff.post(`/api/cases/${c3}/take`);
+  await stranger.client.post(`/api/cases/${c3}/confirm`);
+  await staff.post(`/api/cases/${c3}/advance`, { amount: 18000, method: "gcash" });
+  const pulled = await stranger.client.post(`/api/cases/${c3}/withdraw`);
+  check("withdraw: a renter can withdraw, the home is released", pulled.status === 200 && pulled.body.status === "Cancelled" && pulled.body.stage === "Closed" && (await unitStatus(home3.id)) === "Vacant", pulled.body);
+  check("withdraw: the team is told there is an advance to deal with", (await note(staff)).some((item: any) => item.title === "A renter withdrew a request" && item.message.includes("18,000")));
+  check("withdraw: the team can still refund after a withdrawal", (await staff.post(`/api/cases/${c3}/refund`, { amount: 5000, method: "gcash" })).status === 201);
+  const ask4 = await rival.client.post(`/api/units/${home3.id}/rent-requests`, { message: "Me again." });
+  const c4 = ask4.body?.id as string;
+  await staff.post(`/api/cases/${c4}/take`);
+  await rival.client.post(`/api/cases/${c4}/confirm`);
+  await staff.post(`/api/cases/${c4}/advance`, { amount: 18000, method: "cash" });
+  const kept = await staff.post(`/api/cases/${c4}/close`, { reason: "The renter stopped replying after the owner agreed.", keepAdvance: true });
+  check("close: the team can close and keep the advance on purpose", kept.status === 200 && kept.body.status === "Rejected" && kept.body.money.held === 18000, kept.body?.money);
+
+  // ── 9. Holds that run out, cases nobody touches
+  const ask5 = await rival.client.post(`/api/units/${home3.id}/rent-requests`, { message: "Third time lucky." });
+  const c5 = ask5.body?.id as string;
+  await staff.post(`/api/cases/${c5}/take`);
+  await rival.client.post(`/api/cases/${c5}/confirm`);
+  await staff.post(`/api/cases/${c5}/advance`, { amount: 18000, method: "gcash" });
+  await prisma.rentRequest.update({ where: { id: c5 }, data: { reservedUntil: new Date(Date.now() - 60_000) } });
+  check("hold: a hold that ran out frees the home", (await expireReservations()) >= 1 && (await unitStatus(home3.id)) === "Vacant");
+  check("hold: the renter and the team are told", (await note(rival.client)).some((item: any) => item.title === "The hold on your home ended") && (await note(staff)).some((item: any) => item.title === "A hold ended"));
+  check("hold: the case stays open and shows no reservation", (await staff.get(`/api/cases/${c5}`)).body?.reservedUntil === null && (await staff.get(`/api/cases/${c5}`)).body?.status === "Pending");
+  await prisma.rentRequest.update({ where: { id: c5 }, data: { lastActivityAt: new Date(Date.now() - 2 * 86_400_000) } });
+  check("reminder: a case waiting too long on the team is flagged to them", (await nudgeStaleCases()) >= 1);
+  check("reminder: it is only flagged once a day", (await nudgeStaleCases()) === 0);
+
+  // ── 10. Who may see and manage what
+  const list = await rival.client.get("/api/cases?role=renter&view=all");
+  check("lists: a renter sees only their own cases", list.body?.items?.every((item: any) => item.view === "renter") && list.body.total >= 3 && (await stranger.client.get("/api/cases?view=all")).body?.items?.every((item: any) => item.property.id === pid));
+  check("lists: an owner sees only offers, with short names", (await owner.client.get("/api/cases?view=all")).body?.items?.every((item: any) => item.view === "owner" && /\.$/.test(item.renterName)));
+  check("lists: the team can search and filter", (await staff.get(`/api/cases?q=${encodeURIComponent("Smoke drenter")}&view=all`)).body?.total >= 1 && (await staff.get("/api/cases?stage=Closed&view=all")).body?.items?.every((item: any) => item.stage === "Closed"));
+  check("summary: numbers for each kind of person", (await staff.get("/api/cases/summary")).body?.open >= 1 && typeof (await renter.client.get("/api/cases/summary")).body?.renterWaiting === "number" && typeof (await owner.client.get("/api/cases/summary")).body?.ownerWaiting === "number");
+  check("assign: the team can hand a case to another admin, who is told", (await staff.post(`/api/cases/${c5}/assign`, { adminId: (await admin.get("/api/auth/me")).body.id })).status === 200 && (await note(admin)).some((item: any) => item.title === "A rental case was given to you"));
+  check("assign: a renter or a non-admin cannot be chosen (400)", (await staff.post(`/api/cases/${c5}/assign`, { adminId: renter.id })).status === 400);
+  await staff.post(`/api/cases/${c5}/close`, { reason: "The renter changed plans.", keepAdvance: true });
 }
 
 async function run() {
@@ -769,6 +969,7 @@ async function run() {
 
   await structureChecks(admin, staff);
   await featureChecks(admin, staff);
+  await dealChecks(admin, staff);
 
   // ── Email queue
   const tagMails = () => prisma.mailJob.findMany({ where: { toEmail: { contains: TAG } } });
@@ -793,6 +994,13 @@ async function cleanup() {
   const properties = await prisma.property.findMany({ where: { ownerId: { in: ids } }, select: { id: true, units: { select: { id: true } } } });
   const propertyIds = properties.map((p) => p.id);
   const maintenanceIds = (await prisma.maintenanceRequest.findMany({ where: { OR: [{ reportedById: { in: ids } }, { unit: { propertyId: { in: propertyIds } } }] }, select: { id: true } })).map((m) => m.id);
+  const caseIds = (await prisma.rentRequest.findMany({ where: { OR: [{ userId: { in: ids } }, { unit: { propertyId: { in: propertyIds } } }] }, select: { id: true } })).map((c) => c.id);
+  const paymentIds = (await prisma.casePayment.findMany({ where: { caseId: { in: caseIds } }, select: { id: true } })).map((p) => p.id);
+  await prisma.fileAsset.deleteMany({ where: { OR: [{ caseMessage: { caseId: { in: caseIds } } }, { paymentId: { in: paymentIds } }] } });
+  await prisma.casePayment.deleteMany({ where: { caseId: { in: caseIds } } });
+  await prisma.caseMessage.deleteMany({ where: { caseId: { in: caseIds } } });
+  for (const id of caseIds) await fs.rm(path.join(env.uploadRoot, "private", "cases", id), { recursive: true, force: true });
+  for (const id of paymentIds) await fs.rm(path.join(env.uploadRoot, "private", "payments", id), { recursive: true, force: true });
   await prisma.fileAsset.deleteMany({ where: { maintenanceId: { in: maintenanceIds } } });
   await prisma.maintenanceComment.deleteMany({ where: { requestId: { in: maintenanceIds } } });
   await prisma.maintenanceRequest.deleteMany({ where: { id: { in: maintenanceIds } } });

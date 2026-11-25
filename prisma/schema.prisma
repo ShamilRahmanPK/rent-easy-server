@@ -179,6 +179,7 @@ enum PaymentKind {
   advance
   service_fee
   refund
+  applied_to_rent
 }
 
 enum PaymentMethod {

@@ -48,15 +48,16 @@ export function viewOf(user: AuthUser, record: Pick<CaseRecord, "userId" | "offe
 }
 
 export function money(record: Pick<CaseRecord, "payments">) {
-  let advance = 0, refunded = 0, fee = 0;
+  let advance = 0, refunded = 0, fee = 0, applied = 0;
   for (const payment of record.payments) {
     const amount = Number(payment.amount);
     if (payment.kind === "advance") advance += amount;
     else if (payment.kind === "refund") refunded += amount;
+    else if (payment.kind === "applied_to_rent") applied += amount;
     else fee += amount;
   }
   const round = (n: number) => Math.round(n * 100) / 100;
-  return { advanceReceived: round(advance), refunded: round(refunded), serviceFeeKept: round(fee), held: round(advance - refunded - fee) };
+  return { advanceReceived: round(advance), refunded: round(refunded), serviceFeeKept: round(fee), appliedToRent: round(applied), held: round(advance - refunded - fee - applied) };
 }
 
 // Who has to do something next.
@@ -343,6 +344,9 @@ export async function finalizeCase(record: CaseRecord, actor: AuthUser, options:
   await prisma.$transaction(async (tx) => {
     await tx.rentRequest.update({ where: { id: record.id }, data: { status: "Approved", stage: "Completed", decidedById: actor.id, decidedAt: new Date(), completedAt: new Date(), reservedUntil: null, lastActivityAt: new Date() } });
     if (taken > 0) await tx.casePayment.create({ data: { caseId: record.id, kind: "service_fee", amount: taken, method: "other", note: "Service fee kept from the advance", receivedAt: new Date(), recordedById: actor.id } });
+    // What is left of the advance becomes the first month's rent, so nothing stays "held" once the deal is done.
+    const rest = Math.round((held - taken) * 100) / 100;
+    if (rest > 0) await tx.casePayment.create({ data: { caseId: record.id, kind: "applied_to_rent", amount: rest, method: "other", note: "Applied to the first month's rent", receivedAt: new Date(), recordedById: actor.id } });
   });
   if (fee > taken) {
     await addMessage({ caseId: record.id, thread: "internal", author: actor, kind: "team", body: `Service fee: PHP ${fee.toLocaleString("en-PH")}. Only PHP ${taken.toLocaleString("en-PH")} could be kept from the advance, so PHP ${(fee - taken).toLocaleString("en-PH")} is still to be collected.` });

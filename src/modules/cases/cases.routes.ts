@@ -152,15 +152,15 @@ casesRouter.get("/earnings", requireSuperAdmin, async (_request, response) => {
     const row = slot(p.receivedAt), amount = Number(p.amount);
     if (p.kind === "service_fee") row.fees += amount;
     else if (p.kind === "advance") row.advances += amount;
-    else row.refunds += amount;
+    else if (p.kind === "refund") row.refunds += amount;
   }
   const completedCount = await prisma.rentRequest.count({ where: { stage: "Completed" } });
   const completedRows = await prisma.rentRequest.findMany({ where: { stage: "Completed", completedAt: { not: null } }, select: { completedAt: true } });
   for (const row of completedRows) if (row.completedAt) slot(row.completedAt).deals += 1;
   const round = (n: number) => Math.round(n * 100) / 100;
-  const advances = sum("advance"), refunds = sum("refund"), fees = sum("service_fee");
+  const advances = sum("advance"), refunds = sum("refund"), fees = sum("service_fee"), applied = sum("applied_to_rent");
   response.json({
-    totals: { serviceFees: round(fees), advancesReceived: round(advances), refunded: round(refunds), heldNow: round(advances - refunds - fees), dealsCompleted: completedCount },
+    totals: { serviceFees: round(fees), advancesReceived: round(advances), refunded: round(refunds), heldNow: round(advances - refunds - fees - applied), dealsCompleted: completedCount },
     byMonth: [...months.values()].sort((a, b) => b.month.localeCompare(a.month)).slice(0, 12).map((row) => ({ ...row, fees: round(row.fees), advances: round(row.advances), refunds: round(row.refunds) })),
     recentDeals: completed.map((row) => ({ id: row.id, completedAt: row.completedAt, renter: row.user.fullName, home: `${row.unit.property.name}, ${row.unit.unitNumber}`, fee: round(row.payments.reduce((total, p) => total + Number(p.amount), 0)) })),
   });

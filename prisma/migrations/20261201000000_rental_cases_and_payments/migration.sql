@@ -48,7 +48,7 @@ CREATE TABLE `CaseMessage` (
 CREATE TABLE `CasePayment` (
     `id` VARCHAR(191) NOT NULL,
     `caseId` VARCHAR(191) NOT NULL,
-    `kind` ENUM('advance', 'service_fee', 'refund') NOT NULL,
+    `kind` ENUM('advance', 'service_fee', 'refund', 'applied_to_rent') NOT NULL,
     `amount` DECIMAL(12, 2) NOT NULL,
     `method` ENUM('gcash', 'maya', 'bank', 'cash', 'other') NOT NULL,
     `reference` VARCHAR(120) NULL,
