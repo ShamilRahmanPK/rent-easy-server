@@ -28,6 +28,9 @@ export const hasRole = (user: Pick<AuthUser, "roles">, role: Role) => user.roles
 export const hasAnyRole = (user: Pick<AuthUser, "roles">, roles: Role[]) => roles.some((role) => user.roles.includes(role));
 export const isStaff = (user: Pick<AuthUser, "roles">) => hasAnyRole(user, STAFF_ROLES);
 export const isSuperAdmin = (user: Pick<AuthUser, "roles">) => hasRole(user, "super_admin");
+// The accountant keeps the books: payments, invoices, refunds and reconciliation. A super admin can do the same.
+export const isAccountant = (user: Pick<AuthUser, "roles">) => hasRole(user, "accountant");
+export const isFinance = (user: Pick<AuthUser, "roles">) => hasAnyRole(user, ["accountant", "super_admin"]);
 
 // Returns the signed-in user. Only call inside handlers behind requireAuth.
 export function currentUser(request: Request): AuthUser {
@@ -82,6 +85,7 @@ export function requireRole(...allowedRoles: Role[]) {
 
 export const requireStaff = requireRole(...STAFF_ROLES);
 export const requireSuperAdmin = requireRole("super_admin");
+export const requireFinance = requireRole("accountant", "super_admin");
 
 export function requireVerifiedEmail(request: Request, _response: Response, next: NextFunction) {
   if (!currentUser(request).emailVerified) {

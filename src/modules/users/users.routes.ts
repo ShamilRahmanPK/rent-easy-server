@@ -47,12 +47,12 @@ const statusSchema = z.object({
 });
 
 // Owner and tenant are not set by hand: they follow from what a person owns and rents. Only staff roles are granted here.
-const grantableRoleSchema = z.object({ role: z.enum(["tenant", "owner", "admin", "super_admin"]) });
+const grantableRoleSchema = z.object({ role: z.enum(["tenant", "owner", "admin", "accountant", "super_admin"]) });
 
 const staffSchema = z.object({
   email: emailField,
   fullName: z.string().trim().min(1).max(100),
-  role: z.enum(["admin", "super_admin"]),
+  role: z.enum(["admin", "accountant", "super_admin"]),
 });
 
 // An admin creates the account for a tenant. The ID details are optional here but are needed before the tenant can be linked to a home.
@@ -69,7 +69,7 @@ const tenantSchema = z.object({
 
 const listQuerySchema = paginationSchema.extend({
   q: z.string().trim().max(100).optional(),
-  role: z.enum(["user", "tenant", "owner", "admin", "super_admin"]).optional(),
+  role: z.enum(["user", "tenant", "owner", "admin", "accountant", "super_admin"]).optional(),
   status: z.enum(["Active", "Suspended", "Deactivated"]).optional(),
 });
 
@@ -277,7 +277,7 @@ usersRouter.get("/:id", requireStaff, async (request, response) => {
   response.json({ ...serializeUser(user, { includeIdentity: true }), propertyCount, activeTenancies });
 });
 
-const hasStaffRole = (roles: Role[]) => roles.includes("admin") || roles.includes("super_admin");
+const hasStaffRole = (roles: Role[]) => roles.includes("admin") || roles.includes("accountant") || roles.includes("super_admin");
 
 async function loadManageableTarget(actor: AuthUser, targetId: string) {
   if (targetId === actor.id) throw forbidden("You cannot change your own account here");
@@ -341,7 +341,7 @@ usersRouter.post("/:id/roles", requireStaff, async (request, response) => {
   assertMayChangeRole(actor, role);
   const { target } = await loadManageableTarget(actor, routeParam(request, "id"));
 
-  if ((role === "admin" || role === "super_admin") && !target.emailVerified) throw conflict("The person must verify their email before becoming an admin");
+  if ((role === "admin" || role === "accountant" || role === "super_admin") && !target.emailVerified) throw conflict("The person must verify their email before becoming an admin");
 
   const added = await prisma.$transaction((tx) => grantRole(tx, target.id, role));
   if (!added) throw conflict("The person already has this role");

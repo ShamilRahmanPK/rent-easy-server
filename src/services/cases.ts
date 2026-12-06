@@ -3,12 +3,13 @@ import { writeAudit } from "../lib/audit.js";
 import { conflict, forbidden, notFound, unprocessable } from "../lib/errors.js";
 import { formatPropertyCode, formatUnitCode } from "../lib/formatCode.js";
 import { prisma } from "../lib/prisma.js";
-import { isStaff, type AuthUser } from "../middleware/auth.js";
+import { isAccountant, isStaff, type AuthUser } from "../middleware/auth.js";
 import { maskContacts } from "./contactMask.js";
 import { getDealSettings, serviceFeeFor } from "./deals.js";
 import { serializeFile } from "./files.js";
 import { createLeaseDraft } from "./leases.js";
-import { notifyAdmins, notifyUser } from "./notifications.js";
+import { findActiveUserIdsWithRoles, notifyAdmins, notifyUser } from "./notifications.js";
+import { applyAdvanceToFirstBill } from "./billing.js";
 import { createTenancy } from "./tenancy.js";
 
 // A rent request is handled as a "case" by RentEasy:
@@ -25,11 +26,12 @@ export const caseInclude = {
   user: { select: { id: true, userNumber: true, fullName: true, email: true, phone: true, createdAt: true, emailVerified: true, idType: true, idNumber: true, idDocumentFileId: true } },
   assignedAdmin: { select: { id: true, fullName: true } },
   messages: { include: { author: { select: { id: true, fullName: true } }, files: true }, orderBy: { createdAt: "asc" } },
-  payments: { include: { files: true, recordedBy: { select: { fullName: true } } }, orderBy: { receivedAt: "asc" } },
+  payments: { include: { files: true, recordedBy: { select: { fullName: true } }, approvedBy: { select: { fullName: true } }, checkedBy: { select: { fullName: true } } }, orderBy: { receivedAt: "asc" } },
 } satisfies Prisma.RentRequestInclude;
 
 export type CaseRecord = Prisma.RentRequestGetPayload<{ include: typeof caseInclude }>;
-export type CaseView = "staff" | "renter" | "owner";
+// "finance" is the accountant: they see the case and its money, but do not run the deal.
+export type CaseView = "staff" | "renter" | "owner" | "finance";
 
 export const caseLink = (id: string) => `/cases/${id}`;
 const firstName = (fullName: string) => fullName.trim().split(/\s+/)[0] ?? fullName;
@@ -43,21 +45,27 @@ const dayOnly = (date: Date | null) => (date ? date.toISOString().slice(0, 10) :
 // Staff manage a case unless they are the renter or the owner in it; then they see it as that person would.
 export function viewOf(user: AuthUser, record: Pick<CaseRecord, "userId" | "offeredAt" | "unit">): CaseView | null {
   if (record.userId === user.id) return "renter";
-  if (record.unit.property.ownerId === user.id) return record.offeredAt ? "owner" : isStaff(user) ? null : null;
-  return isStaff(user) ? "staff" : null;
+  if (record.unit.property.ownerId === user.id) return record.offeredAt ? "owner" : null;
+  if (isStaff(user)) return "staff";
+  return isAccountant(user) ? "finance" : null;
 }
 
 export function money(record: Pick<CaseRecord, "payments">) {
-  let advance = 0, refunded = 0, fee = 0, applied = 0;
+  let advance = 0, refunded = 0, refundPending = 0, fee = 0, applied = 0;
   for (const payment of record.payments) {
     const amount = Number(payment.amount);
+    if (payment.kind === "refund" && payment.approval === "Rejected") continue;
     if (payment.kind === "advance") advance += amount;
-    else if (payment.kind === "refund") refunded += amount;
+    else if (payment.kind === "refund") {
+      // A refund still waiting for approval is already counted as leaving, so it cannot be asked for twice.
+      if (payment.approval === "Pending") refundPending += amount;
+      else refunded += amount;
+    }
     else if (payment.kind === "applied_to_rent") applied += amount;
     else fee += amount;
   }
   const round = (n: number) => Math.round(n * 100) / 100;
-  return { advanceReceived: round(advance), refunded: round(refunded), serviceFeeKept: round(fee), appliedToRent: round(applied), held: round(advance - refunded - fee - applied) };
+  return { advanceReceived: round(advance), refunded: round(refunded), refundPending: round(refundPending), serviceFeeKept: round(fee), appliedToRent: round(applied), held: round(advance - refunded - refundPending - fee - applied) };
 }
 
 // Who has to do something next.
@@ -88,6 +96,13 @@ export function actionsFor(user: AuthUser, record: CaseRecord): string[] {
   } else if (view === "owner") {
     if (open) actions.push("message");
     if (open && record.stage === "OfferedToOwner") actions.push("accept", "decline");
+  } else if (view === "finance") {
+    // The accountant sees the case and handles its money; the deal itself belongs to the admins.
+    if (open) {
+      actions.push("message:internal");
+      if (["RenterConfirmed", "OfferedToOwner", "OwnerAccepted"].includes(record.stage)) actions.push("record_advance");
+    }
+    if (money(record).held > 0) actions.push("refund");
   } else {
     if (open) {
       actions.push("message:renter", "message:internal");
@@ -130,6 +145,13 @@ function serializePayment(payment: CaseRecord["payments"][number]) {
     note: payment.note,
     receivedAt: payment.receivedAt,
     recordedBy: payment.recordedBy.fullName,
+    approval: payment.approval,
+    approvedBy: payment.approvedBy?.fullName ?? null,
+    approvalNote: payment.approvalNote,
+    check: payment.check,
+    checkedBy: payment.checkedBy?.fullName ?? null,
+    checkedAt: payment.checkedAt,
+    statementRef: payment.statementRef,
     files: payment.files.map((file: FileAsset) => serializeFile(file)),
   };
 }
@@ -185,7 +207,7 @@ export async function serializeCase(record: CaseRecord, user: AuthUser) {
       offerSent: Boolean(record.offeredAt),
       ownerAnswered: record.ownerDecision !== null && record.stage !== "OwnerDeclined",
       messages: record.messages.filter((m) => m.thread === "renter").map((m) => serializeMessage(m, user)),
-      money: { advanceReceived: totals.advanceReceived, refunded: totals.refunded },
+      money: { advanceReceived: totals.advanceReceived, refunded: totals.refunded, refundPending: totals.refundPending },
     };
   }
   if (view === "owner") {
@@ -231,12 +253,12 @@ export function serializeCaseItem(record: CaseRecord, user: AuthUser) {
     property: propertySummary(record),
     renterName: view === "owner" ? shortName(record.user.fullName) : record.user.fullName,
     moveInDate: dayOnly(record.moveInDate),
-    assignedAdmin: view === "staff" && record.assignedAdmin ? { id: record.assignedAdmin.id, name: record.assignedAdmin.fullName } : null,
+    assignedAdmin: view !== "owner" && view !== "renter" && record.assignedAdmin ? { id: record.assignedAdmin.id, name: record.assignedAdmin.fullName } : null,
     reservedUntil: record.reservedUntil,
     lastActivityAt: record.lastActivityAt,
     createdAt: record.createdAt,
-    messageCount: record.messages.filter((m) => (view === "staff" ? true : m.thread === (view === "owner" ? "owner" : "renter"))).length,
-    ...(view === "staff" ? { held: money(record).held } : {}),
+    messageCount: record.messages.filter((m) => (view === "staff" || view === "finance" ? true : m.thread === (view === "owner" ? "owner" : "renter"))).length,
+    ...(view === "staff" || view === "finance" ? { held: money(record).held } : {}),
   };
 }
 
@@ -271,6 +293,11 @@ export async function tellRenter(record: CaseRecord, title: string, message: str
 }
 export async function tellOwner(record: CaseRecord, title: string, message: string) {
   await notifyUser({ userId: record.unit.property.ownerId, type: "case.update", title, message, link: caseLink(record.id), email: caseEmail(title, message) });
+}
+// The accountant is told about money: new requests, advances to check, refunds to approve.
+export async function tellFinance(record: Pick<CaseRecord, "id">, title: string, message: string, exceptUserId?: string) {
+  const ids = (await findActiveUserIdsWithRoles(["accountant"])).filter((id) => id !== exceptUserId);
+  await Promise.all(ids.map((userId) => notifyUser({ userId, type: "case.finance", title, message, link: caseLink(record.id) })));
 }
 export async function tellTeam(record: CaseRecord, title: string, message: string, exceptUserId?: string) {
   const ids = await teamToTell(record, exceptUserId);
@@ -352,6 +379,9 @@ export async function finalizeCase(record: CaseRecord, actor: AuthUser, options:
     await addMessage({ caseId: record.id, thread: "internal", author: actor, kind: "team", body: `Service fee: PHP ${fee.toLocaleString("en-PH")}. Only PHP ${taken.toLocaleString("en-PH")} could be kept from the advance, so PHP ${(fee - taken).toLocaleString("en-PH")} is still to be collected.` });
   }
   const lease = await createLeaseDraft(tenancy.id, actor.id);
+  // The first month's bill is made now, and what is left of the advance pays for it.
+  await applyAdvanceToFirstBill(tenancy.id, Math.round((held - taken) * 100) / 100, actor.id);
+  await tellFinance(record, "A deal is complete", `${record.user.fullName} is now the tenant of ${record.unit.property.name}, ${record.unit.unitNumber}. Service fee kept: PHP ${taken.toLocaleString("en-PH")}.${fee > taken ? ` PHP ${(fee - taken).toLocaleString("en-PH")} of the fee is still to be collected.` : ""}`, actor.id);
   await writeAudit({ request: options.request, actorId: actor.id, action: "case.finalize", entity: "RentRequest", entityId: record.id, after: { tenancyId: tenancy.id, leaseId: lease.id, fee: taken } });
 
   const after = await prisma.rentRequest.findUniqueOrThrow({ where: { id: record.id }, include: caseInclude });

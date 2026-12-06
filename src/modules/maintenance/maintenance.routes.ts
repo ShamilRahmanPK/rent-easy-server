@@ -6,9 +6,12 @@ import { routeParam } from "../../lib/http.js";
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../../lib/errors.js";
 import { pageResult, pageWindow, paginationSchema } from "../../lib/pagination.js";
 import { prisma } from "../../lib/prisma.js";
-import { currentUser, isStaff, requireAuth } from "../../middleware/auth.js";
+import { currentUser, isStaff, requireAuth, requireStaff } from "../../middleware/auth.js";
 import { uploadLimiter } from "../../middleware/rateLimit.js";
 import { documentUpload } from "../../middleware/upload.js";
+import { createInvoice, getFinanceSettings, pesoText, tellTenantAboutInvoice, todayOnly } from "../../services/billing.js";
+import { maskContacts } from "../../services/contactMask.js";
+import { notifyAdmins, notifyUser } from "../../services/notifications.js";
 import { removeStoredFiles, serializeFile, storePrivateFile } from "../../services/files.js";
 import {
   ACTIVE_STATUSES,
@@ -61,7 +64,7 @@ maintenanceRouter.post("/", async (request, response) => {
   const tenancy = tenancies[0];
 
   const created = await prisma.maintenanceRequest.create({
-    data: { tenancyId: tenancy.id, unitId: tenancy.unitId, reportedById: user.id, category: input.category, priority: input.priority, title: input.title, description: input.description },
+    data: { tenancyId: tenancy.id, unitId: tenancy.unitId, reportedById: user.id, category: input.category, priority: input.priority, title: input.title, description: maskContacts(input.description).text },
     include: maintenanceInclude,
   });
   await writeAudit({ request, actorId: user.id, action: "maintenance.create", entity: "MaintenanceRequest", entityId: created.id, after: { category: input.category, priority: input.priority } });
@@ -93,7 +96,8 @@ maintenanceRouter.get("/", async (request, response) => {
 maintenanceRouter.get("/summary", async (request, response) => {
   const user = currentUser(request);
   const [toHandle, toConfirm, mineOpen] = await Promise.all([
-    prisma.maintenanceRequest.count({ where: { AND: [visibleTo(user, isStaff(user) ? undefined : "owner"), { status: "Open" }] } }),
+    // The team handles new reports. An owner only has repairs waiting for their agreement.
+    prisma.maintenanceRequest.count({ where: { AND: [visibleTo(user, isStaff(user) ? undefined : "owner"), isStaff(user) ? { status: "Open" } : { approval: "Asked", status: { in: ACTIVE_STATUSES } }] } }),
     prisma.maintenanceRequest.count({ where: { AND: [visibleTo(user, "tenant"), { status: "Resolved" }] } }),
     prisma.maintenanceRequest.count({ where: { AND: [visibleTo(user, "tenant"), { status: { in: ACTIVE_STATUSES } }] } }),
   ]);
@@ -140,7 +144,9 @@ maintenanceRouter.post("/:id/comments", async (request, response) => {
   const record = await loadMaintenanceFor(user, routeParam(request, "id"));
   if (record.status === "Closed" || record.status === "Cancelled") throw conflict("This request is finished");
 
-  await prisma.maintenanceComment.create({ data: { requestId: record.id, authorId: user.id, message } });
+  // The tenant and the owner deal through RentEasy, so contact details typed here are hidden.
+  const safeMessage = isStaff(user) ? message : maskContacts(message).text;
+  await prisma.maintenanceComment.create({ data: { requestId: record.id, authorId: user.id, message: safeMessage } });
   await prisma.maintenanceRequest.update({ where: { id: record.id }, data: { updatedAt: new Date() } });
   await tellAboutMaintenance(record, user.id, "New message on a maintenance request", `${user.fullName} on “${record.title}”: ${message.slice(0, 160)}`);
   response.status(201).json(serializeMaintenance(await loadMaintenanceFor(user, record.id), user, { detail: true }));
@@ -169,6 +175,100 @@ maintenanceRouter.post("/:id/status", async (request, response) => {
 
   const label: Record<string, string> = { Acknowledged: "was received", InProgress: "is being worked on", Resolved: "was marked as fixed", Closed: "was confirmed as fixed and closed", Cancelled: "was cancelled", Open: "was reopened" };
   await tellAboutMaintenance(record, user.id, "Maintenance request updated", `“${record.title}” ${label[status]}.${note ? ` Note: ${note.slice(0, 160)}` : ""}`);
+  response.json(serializeMaintenance(await loadMaintenanceFor(user, record.id), user, { detail: true }));
+});
+
+// ───────────── RentEasy arranges the repair ─────────────
+
+const estimateSchema = z.object({
+  amount: z.coerce.number().positive("Enter the price").max(9_999_999),
+  vendor: z.string().trim().max(120).optional(),
+  // Tenant damage is not the owner's cost, so the owner is not asked.
+  payer: z.enum(["owner", "tenant"]).default("owner"),
+  note: z.string().trim().max(300).optional(),
+});
+
+// The team prices the job. Up to the limit in settings it goes ahead; above it the owner is asked first.
+maintenanceRouter.post("/:id/estimate", requireStaff, async (request, response) => {
+  const user = currentUser(request);
+  const input = estimateSchema.parse(request.body);
+  const record = await loadMaintenanceFor(user, routeParam(request, "id"));
+  if (record.status === "Closed" || record.status === "Cancelled") throw conflict("This request is finished");
+  if (record.cost !== null && (record.chargeInvoiceId || (await prisma.payoutLine.findUnique({ where: { maintenanceId: record.id } })))) throw conflict("The cost was already charged");
+  const limit = (await getFinanceSettings()).repairAutoLimit;
+  const approval = input.payer === "tenant" || input.amount <= limit ? "NotNeeded" : "Asked";
+  await prisma.$transaction([
+    prisma.maintenanceRequest.update({ where: { id: record.id }, data: { estimate: input.amount, vendor: input.vendor ?? null, payer: input.payer, approval, approvalNote: null, approvalAt: null, ...(record.status === "Open" ? { status: "Acknowledged" } : {}) } }),
+    prisma.maintenanceComment.create({ data: { requestId: record.id, authorId: user.id, message: approval === "Asked" ? `The team priced this repair at ${pesoText(input.amount)}. The owner is asked to agree.` : `The team priced this repair at ${pesoText(input.amount)} and is arranging it.` } }),
+  ]);
+  await writeAudit({ request, actorId: user.id, action: "maintenance.estimate", entity: "MaintenanceRequest", entityId: record.id, after: { amount: input.amount, approval } });
+  const ownerId = record.unit.property.ownerId;
+  if (approval === "Asked") {
+    await notifyUser({ userId: ownerId, type: "maintenance.approval", title: "A repair needs your agreement", message: `“${record.title}” at ${record.unit.property.name}, ${record.unit.unitNumber}: ${pesoText(input.amount)}. Agree or decline in the app.`, link: `/maintenance/${record.id}` });
+  } else if (input.payer === "owner") {
+    await notifyUser({ userId: ownerId, type: "maintenance.update", title: "A small repair is going ahead", message: `“${record.title}” at ${record.unit.property.name}, ${record.unit.unitNumber}: about ${pesoText(input.amount)}, under ${pesoText(limit)}, so we are arranging it. The cost comes off your next payout.`, link: `/maintenance/${record.id}` });
+  }
+  await notifyUser({ userId: record.tenancy.tenantId, type: "maintenance.update", title: "Your repair is being arranged", message: `RentEasy is arranging “${record.title}”.`, link: `/maintenance/${record.id}` });
+  response.json(serializeMaintenance(await loadMaintenanceFor(user, record.id), user, { detail: true }));
+});
+
+// The owner agrees to a price, or declines it.
+maintenanceRouter.post("/:id/decision", async (request, response) => {
+  const user = currentUser(request);
+  const input = z.object({ decision: z.enum(["approve", "decline"]), note: z.string().trim().max(300).optional() }).parse(request.body);
+  const record = await loadMaintenanceFor(user, routeParam(request, "id"));
+  if (!sidesOf(user, record).includes("owner")) throw forbidden("Only the owner of this home can decide");
+  if (record.approval !== "Asked") throw conflict("There is no price waiting for your answer");
+  if (input.decision === "decline" && !input.note) throw unprocessable("Tell us why, so we can find another way");
+  const approved = input.decision === "approve";
+  await prisma.$transaction([
+    prisma.maintenanceRequest.update({ where: { id: record.id }, data: { approval: approved ? "Approved" : "Declined", approvalNote: input.note ?? null, approvalAt: new Date() } }),
+    prisma.maintenanceComment.create({ data: { requestId: record.id, authorId: user.id, message: approved ? `The owner agreed to ${pesoText(Number(record.estimate))}.${input.note ? ` ${input.note}` : ""}` : `The owner did not agree. ${input.note}` } }),
+  ]);
+  await writeAudit({ request, actorId: user.id, action: `maintenance.${approved ? "approve" : "decline"}`, entity: "MaintenanceRequest", entityId: record.id });
+  await notifyAdmins({ type: "maintenance.decision", title: approved ? "The owner agreed to a repair" : "The owner declined a repair", message: `“${record.title}” at ${record.unit.property.name}, ${record.unit.unitNumber}.${input.note ? ` ${input.note.slice(0, 160)}` : ""}`, link: `/maintenance/${record.id}` }, user.id);
+  response.json(serializeMaintenance(await loadMaintenanceFor(user, record.id), user, { detail: true }));
+});
+
+// The work is done and paid for. The owner's share comes off their next payout; tenant damage is billed to the tenant.
+maintenanceRouter.post("/:id/cost", requireStaff, async (request, response) => {
+  const user = currentUser(request);
+  const input = z.object({ amount: z.coerce.number().positive("Enter what it cost").max(9_999_999), payer: z.enum(["owner", "tenant"]), note: z.string().trim().max(300).optional(), vendor: z.string().trim().max(120).optional() }).parse(request.body);
+  const record = await loadMaintenanceFor(user, routeParam(request, "id"));
+  if (record.status === "Cancelled") throw conflict("This request was cancelled");
+  if (record.chargeInvoiceId || (await prisma.payoutLine.findUnique({ where: { maintenanceId: record.id } }))) throw conflict("The cost was already charged");
+  if (input.payer === "tenant" && (input.note ?? "").length < 5) throw unprocessable("Say what the tenant damaged, so the bill makes sense to them");
+
+  if (input.payer === "owner") {
+    const limit = (await getFinanceSettings()).repairAutoLimit;
+    if (record.approval === "Declined") throw unprocessable("The owner declined this repair. Price it again or ask them first.");
+    if (record.approval === "Asked") throw unprocessable("The owner has not answered yet");
+    if (input.amount > limit) {
+      if (record.approval !== "Approved") throw unprocessable(`This is above ${pesoText(limit)}, so the owner must agree first. Price the job to ask them.`);
+      if (input.amount > Number(record.estimate ?? 0) * 1.1) throw unprocessable(`The owner agreed to ${pesoText(Number(record.estimate))}. This is more than 10% above it, so ask them again.`);
+    }
+  }
+
+  let invoiceId: string | null = null;
+  if (input.payer === "tenant") {
+    const invoice = await createInvoice({
+      tenancyId: record.tenancyId,
+      tenantId: record.tenancy.tenantId,
+      period: null,
+      title: `Repair: ${record.title}`.slice(0, 160),
+      dueDate: new Date(todayOnly().getTime() + 7 * 86_400_000),
+      items: [{ kind: "service", label: input.note ?? record.title, amount: input.amount }],
+      createdById: user.id,
+    });
+    invoiceId = invoice.id;
+    await tellTenantAboutInvoice(invoice);
+  }
+  await prisma.$transaction([
+    prisma.maintenanceRequest.update({ where: { id: record.id }, data: { cost: input.amount, payer: input.payer, costNote: input.note ?? null, costAt: new Date(), chargeInvoiceId: invoiceId, ...(input.vendor ? { vendor: input.vendor } : {}) } }),
+    prisma.maintenanceComment.create({ data: { requestId: record.id, authorId: user.id, message: input.payer === "tenant" ? `The repair cost ${pesoText(input.amount)}. It was billed to the tenant.` : `The repair cost ${pesoText(input.amount)}. It will be taken off the owner's next payout.` } }),
+  ]);
+  await writeAudit({ request, actorId: user.id, action: "maintenance.cost", entity: "MaintenanceRequest", entityId: record.id, after: { amount: input.amount, payer: input.payer } });
+  if (input.payer === "owner") await notifyUser({ userId: record.unit.property.ownerId, type: "maintenance.update", title: "A repair cost was recorded", message: `“${record.title}” cost ${pesoText(input.amount)}. It is taken off your next payout and listed on the statement.`, link: `/maintenance/${record.id}` });
   response.json(serializeMaintenance(await loadMaintenanceFor(user, record.id), user, { detail: true }));
 });
 

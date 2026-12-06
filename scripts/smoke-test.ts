@@ -343,17 +343,18 @@ async function featureChecks(admin: Client, staff: Client) {
   check("maintenance: the photo cannot be deleted (400)", (await tenant.client.delete(`/api/files/${fileId}`)).status === 400);
   check("maintenance: a stranger cannot open the request (404)", (await renter.client.get(`/api/maintenance/${mid}`)).status === 404);
   check("maintenance: lists are scoped (tenant, owner and team see it, others none)", (await tenant.client.get("/api/maintenance")).body?.total === 1 && (await owner.client.get("/api/maintenance")).body?.total === 1 && (await renter.client.get("/api/maintenance")).body?.total === 0 && (await admin.get("/api/maintenance?pageSize=100")).body?.items?.some((item: any) => item.id === mid));
-  check("maintenance: the owner has one waiting", (await owner.client.get("/api/maintenance/summary")).body?.toHandle === 1);
+  check("maintenance: the team has a new report waiting, the owner has nothing to answer yet", (await staff.get("/api/maintenance/summary")).body?.toHandle >= 1 && (await owner.client.get("/api/maintenance/summary")).body?.toHandle === 0);
   check("maintenance: a tenant cannot start the work (409)", (await tenant.client.post(`/api/maintenance/${mid}/status`, { status: "InProgress" })).status === 409);
-  check("maintenance: the owner acknowledges it", (await owner.client.post(`/api/maintenance/${mid}/status`, { status: "Acknowledged", note: "A plumber comes on Friday." })).body?.status === "Acknowledged");
+  check("maintenance: RentEasy stays in the middle, so the owner cannot move it (409)", (await owner.client.post(`/api/maintenance/${mid}/status`, { status: "Acknowledged" })).status === 409);
+  check("maintenance: the team acknowledges it", (await staff.post(`/api/maintenance/${mid}/status`, { status: "Acknowledged", note: "A plumber comes on Friday." })).body?.status === "Acknowledged");
   check("maintenance: the tenant is told", (await tenant.client.get("/api/notifications?pageSize=100")).body?.items?.some((item: any) => item.type === "maintenance.update" && item.message.includes("was received") && item.message.includes("Friday")));
   const talk = await tenant.client.post(`/api/maintenance/${mid}/comments`, { message: "Thank you, I will be home after 5." });
-  check("maintenance: a message joins the conversation with the right role label", talk.status === 201 && talk.body.comments.at(-1).author.role === "Tenant" && talk.body.comments.some((c: any) => c.statusChange === "Acknowledged" && c.author.role === "Owner"), talk.body?.comments);
-  check("maintenance: the owner starts the work", (await owner.client.post(`/api/maintenance/${mid}/status`, { status: "InProgress" })).body?.status === "InProgress");
-  check("maintenance: the owner marks it fixed", (await owner.client.post(`/api/maintenance/${mid}/status`, { status: "Resolved" })).body?.status === "Resolved");
+  check("maintenance: a message joins the conversation with the right role label", talk.status === 201 && talk.body.comments.at(-1).author.role === "Tenant" && talk.body.comments.some((c: any) => c.statusChange === "Acknowledged" && c.author.role === "RentEasy team"), talk.body?.comments);
+  check("maintenance: the team starts the work", (await staff.post(`/api/maintenance/${mid}/status`, { status: "InProgress" })).body?.status === "InProgress");
+  check("maintenance: the team marks it fixed", (await staff.post(`/api/maintenance/${mid}/status`, { status: "Resolved" })).body?.status === "Resolved");
   check("maintenance: 'not fixed' needs a reason (422)", (await tenant.client.post(`/api/maintenance/${mid}/status`, { status: "Open" })).status === 422);
   check("maintenance: the tenant reopens it with a reason", (await tenant.client.post(`/api/maintenance/${mid}/status`, { status: "Open", note: "It still drips." })).body?.status === "Open");
-  await owner.client.post(`/api/maintenance/${mid}/status`, { status: "Resolved" });
+  await staff.post(`/api/maintenance/${mid}/status`, { status: "Resolved" });
   check("maintenance: the team can also act on it", (await staff.get(`/api/maintenance/${mid}`)).body?.actions?.includes("comment"));
   check("maintenance: the tenant has one to confirm", (await tenant.client.get("/api/maintenance/summary")).body?.toConfirm === 1);
   const closed = await tenant.client.post(`/api/maintenance/${mid}/status`, { status: "Closed" });
@@ -366,9 +367,41 @@ async function featureChecks(admin: Client, staff: Client) {
   check("maintenance: the owner cannot cancel it (409)", (await owner.client.post(`/api/maintenance/${urgent.body.id}/status`, { status: "Cancelled" })).status === 409);
   check("maintenance: the tenant can cancel while it is open", (await tenant.client.post(`/api/maintenance/${urgent.body.id}/status`, { status: "Cancelled" })).body?.status === "Cancelled");
   const stale = await tenant.client.post("/api/maintenance", { ...report, title: "A cracked window" });
-  await owner.client.post(`/api/maintenance/${stale.body.id}/status`, { status: "Resolved" });
+  await staff.post(`/api/maintenance/${stale.body.id}/status`, { status: "Resolved" });
   await prisma.maintenanceRequest.update({ where: { id: stale.body.id }, data: { resolvedAt: new Date(Date.now() - 8 * 86_400_000) } });
   check("maintenance: an unconfirmed fix closes itself after a week", (await closeStaleResolved()) >= 1 && (await tenant.client.get(`/api/maintenance/${stale.body.id}`)).body?.status === "Closed");
+
+  // RentEasy arranges repairs: it prices them, asks the owner above the limit, and decides who pays.
+  const newReport = async (title: string) => (await tenant.client.post("/api/maintenance", { ...report, title })).body.id as string;
+  const small = await newReport("The bedroom door will not lock");
+  check("repair: only the team can price a job (403)", (await tenant.client.post(`/api/maintenance/${small}/estimate`, { amount: 100 })).status === 403 && (await owner.client.post(`/api/maintenance/${small}/estimate`, { amount: 100 })).status === 403);
+  const priced = await staff.post(`/api/maintenance/${small}/estimate`, { amount: 1500, vendor: "Mang Jun Locksmith" });
+  check("repair: a job at or under PHP 2,000 goes ahead without asking the owner", priced.status === 200 && priced.body.repair.approval === "NotNeeded" && priced.body.status === "Acknowledged" && priced.body.repair.estimate === 1500, priced.body?.repair);
+  check("repair: the owner is told it is going ahead, and nobody is asked", (await owner.client.get("/api/notifications?pageSize=100")).body?.items?.some((item: any) => item.title === "A small repair is going ahead") && (await owner.client.get("/api/maintenance/summary")).body?.toHandle === 0);
+  const big = await newReport("The water heater stopped working");
+  const bigPriced = await staff.post(`/api/maintenance/${big}/estimate`, { amount: 5000, vendor: "Cebu Heaters" });
+  check("repair: a bigger job is held until the owner agrees", bigPriced.body?.repair?.approval === "Asked" && bigPriced.body.actions.includes("estimate") && (await owner.client.get(`/api/maintenance/${big}`)).body.actions.includes("decide") && (await owner.client.get("/api/maintenance/summary")).body?.toHandle === 1);
+  check("repair: the owner is told, with the price", (await owner.client.get("/api/notifications?pageSize=100")).body?.items?.some((item: any) => item.title === "A repair needs your agreement" && item.message.includes("5,000")));
+  check("repair: the cost cannot be recorded while the owner has not answered (422)", (await staff.post(`/api/maintenance/${big}/cost`, { amount: 5000, payer: "owner" })).status === 422);
+  check("repair: only the owner of the home can decide (403), and a decline needs a reason (422)", (await tenant.client.post(`/api/maintenance/${big}/decision`, { decision: "approve" })).status === 403 && (await staff.post(`/api/maintenance/${big}/decision`, { decision: "approve" })).status === 403 && (await owner.client.post(`/api/maintenance/${big}/decision`, { decision: "decline" })).status === 422);
+  check("repair: the owner declines and the team is told", (await owner.client.post(`/api/maintenance/${big}/decision`, { decision: "decline", note: "Too expensive, please get another quote." })).body?.repair?.approval === "Declined" && (await admin.get("/api/notifications?pageSize=100")).body?.items?.some((item: any) => item.title === "The owner declined a repair"));
+  check("repair: a declined repair cannot be charged to the owner (422), and cannot be decided twice (409)", (await staff.post(`/api/maintenance/${big}/cost`, { amount: 5000, payer: "owner" })).status === 422 && (await owner.client.post(`/api/maintenance/${big}/decision`, { decision: "approve" })).status === 409);
+  await staff.post(`/api/maintenance/${big}/estimate`, { amount: 4200, vendor: "Another Heaters Co" });
+  check("repair: the team prices it again and the owner agrees", (await owner.client.post(`/api/maintenance/${big}/decision`, { decision: "approve" })).body?.repair?.approval === "Approved");
+  check("repair: the cost cannot be more than 10 percent above what the owner agreed (422)", (await staff.post(`/api/maintenance/${big}/cost`, { amount: 5000, payer: "owner" })).status === 422);
+  const costed = await staff.post(`/api/maintenance/${big}/cost`, { amount: 4400, payer: "owner" });
+  check("repair: the real cost is recorded against the owner, and once only (409)", costed.status === 200 && costed.body.repair.cost === 4400 && costed.body.repair.payer === "owner" && (await owner.client.get("/api/notifications?pageSize=100")).body?.items?.some((item: any) => item.title === "A repair cost was recorded"));
+  const tenantSees = (await tenant.client.get(`/api/maintenance/${big}`)).body.repair;
+  check("repair: the tenant never sees what an owner's repair costs", tenantSees.cost === null && tenantSees.estimate === null && tenantSees.vendor === null && tenantSees.approval === null, tenantSees);
+  const damage = await newReport("A broken bathroom mirror");
+  check("repair: tenant damage is priced without asking the owner", (await staff.post(`/api/maintenance/${damage}/estimate`, { amount: 8000, payer: "tenant" })).body?.repair?.approval === "NotNeeded");
+  check("repair: billing the tenant needs a reason (422)", (await staff.post(`/api/maintenance/${damage}/cost`, { amount: 8000, payer: "tenant" })).status === 422);
+  const billed = await staff.post(`/api/maintenance/${damage}/cost`, { amount: 8000, payer: "tenant", note: "The mirror was broken by the tenant." });
+  const tenantBills = (await tenant.client.get("/api/bills")).body;
+  check("repair: the tenant is billed for damage, can see why, and the bill is theirs", billed.status === 200 && tenantBills.items.some((bill: any) => bill.title.startsWith("Repair:") && bill.total === 8000) && (await tenant.client.get(`/api/maintenance/${damage}`)).body.repair.cost === 8000 && tenantBills.items.some((bill: any) => bill.id === (billed.body.repair.billId as string)) && (await tenant.client.get(`/api/maintenance/${damage}`)).body.repair.billId === billed.body.repair.billId, billed.body?.repair);
+  check("repair: it cannot be billed twice (409)", (await staff.post(`/api/maintenance/${damage}/cost`, { amount: 8000, payer: "tenant", note: "The mirror was broken by the tenant." })).status === 409);
+  const masked = await tenant.client.post(`/api/maintenance/${small}/comments`, { message: "Call me on 0917 123 4567 or mail me at me@example.com" });
+  check("repair: contact details typed by the tenant are hidden from the owner", masked.status === 201 && !JSON.stringify((await owner.client.get(`/api/maintenance/${small}`)).body).includes("0917") && JSON.stringify((await owner.client.get(`/api/maintenance/${small}`)).body).includes("contact details hidden"));
 
   // ── 9. Lease agreements
   const draft = await owner.client.post(`/api/tenancies/${tenancyId}/lease`);
@@ -431,7 +464,7 @@ async function featureChecks(admin: Client, staff: Client) {
 }
 
 // A rent request handled by RentEasy: conversations, the advance and hold, the offer to the owner, finishing, refunds and fees.
-async function dealChecks(admin: Client, staff: Client) {
+async function dealChecks(admin: Client, staff: Client, accountant: Client) {
   const { maskContacts } = await import("../src/services/contactMask.js");
   const { expireReservations, nudgeStaleCases } = await import("../src/services/cases.js");
   const aUnit = (unitNumber: string, extra: Record<string, unknown> = {}) => ({ unitNumber, unitType: "one_bedroom", bedrooms: 1, bathrooms: 1, floorArea: 30, furnishing: "Unfurnished", monthlyRent: 20000, securityDeposit: 40000, ...extra });
@@ -465,6 +498,7 @@ async function dealChecks(admin: Client, staff: Client) {
   check("case: a request keeps the details the renter gave and starts as Submitted", asked.status === 201 && asked.body.stage === "Submitted" && asked.body.moveInDate === "2027-01-05", asked.body);
   check("case: the owner is not told", !(await note(owner.client)).some((item: any) => /case\.|rent_request/.test(item.type) && item.link?.includes(cid)));
   check("case: the team is told", (await note(admin)).some((item: any) => item.type === "rent_request.received" && item.link === `/cases/${cid}`));
+  check("case: the accountant is told about the enquiry too", (await note(accountant)).some((item: any) => item.type === "case.finance" && item.link === `/cases/${cid}`));
   check("case: the owner cannot see it yet (404), nor can a stranger", (await owner.client.get(`/api/cases/${cid}`)).status === 404 && (await stranger.client.get(`/api/cases/${cid}`)).status === 404);
   check("case: the owner's offer list is empty", (await owner.client.get("/api/owner/requests")).body?.total === 0 && (await owner.client.get("/api/owner/summary")).body?.pendingRequests === 0);
   const mine = await renter.client.get(`/api/cases/${cid}`);
@@ -586,8 +620,17 @@ async function dealChecks(admin: Client, staff: Client) {
   check("decline: the owner's private note is only for the team", teamAfterDecline.body?.ownerNote === "I decided to sell." && !JSON.stringify((await rival.client.get(`/api/cases/${c2}`)).body).includes("decided to sell"));
   check("decline: closing with money still held is refused until it is refunded (409)", (await staff.post(`/api/cases/${c2}/close`, { reason: "The owner is not able to go ahead." })).status === 409);
   check("decline: a refund larger than the advance is refused (422)", (await staff.post(`/api/cases/${c2}/refund`, { amount: 99999, method: "bank" })).status === 422);
-  const refunded = await staff.post(`/api/cases/${c2}/refund`, { amount: 15000, method: "bank", reference: "BDO-REFUND-1" });
-  check("decline: the advance is refunded in full and the renter is told", refunded.status === 201 && refunded.body.money.held === 0 && refunded.body.money.refunded === 15000 && (await note(rival.client)).some((item: any) => item.title === "Your advance was refunded"), refunded.body?.money);
+  const asked2 = await staff.post(`/api/cases/${c2}/refund`, { amount: 15000, method: "bank", reference: "BDO-REFUND-1" });
+  check("decline: an admin's refund only asks; nothing is paid or told yet", asked2.status === 201 && asked2.body.money.refundPending === 15000 && asked2.body.money.refunded === 0 && asked2.body.money.held === 0 && !(await note(rival.client)).some((item: any) => item.title === "Your advance was refunded"), asked2.body?.money);
+  check("decline: the accountant is told there is a refund to approve", (await note(accountant)).some((item: any) => item.title === "A refund to approve"));
+  const pendingId = asked2.body.payments.find((p: any) => p.kind === "refund").id as string;
+  check("decline: the admin who asked cannot approve it (403)", (await staff.post(`/api/finance/approvals/${pendingId}`, { decision: "approve", reference: "X" })).status === 403);
+  const queue = await accountant.get("/api/finance/approvals");
+  check("decline: the accountant sees it waiting, with who asked", queue.body?.some((row: any) => row.id === pendingId && row.canDecide === true && row.amount === 15000), queue.body);
+  const approved2 = await accountant.post(`/api/finance/approvals/${pendingId}`, { decision: "approve", method: "bank", reference: "BDO-REFUND-1" });
+  const refunded = await staff.get(`/api/cases/${c2}`);
+  check("decline: the advance is refunded in full and the renter is told", approved2.status === 200 && refunded.body.money.held === 0 && refunded.body.money.refunded === 15000 && refunded.body.money.refundPending === 0 && (await note(rival.client)).some((item: any) => item.title === "Your advance was refunded"), refunded.body?.money);
+  check("decline: approving again is refused (409)", (await accountant.post(`/api/finance/approvals/${pendingId}`, { decision: "approve", reference: "X" })).status === 409);
   check("decline: closing needs a reason (400)", (await staff.post(`/api/cases/${c2}/close`, { reason: "no" })).status === 400);
   const closed = await staff.post(`/api/cases/${c2}/close`, { reason: "The owner is not able to go ahead with this home." });
   check("decline: the case is closed and the home is free and public again", closed.status === 200 && closed.body.status === "Rejected" && closed.body.stage === "Closed" && (await unitStatus(home2.id)) === "Vacant" && (await new Client().get(`/api/public/listings/${home2.id}`)).status === 200, closed.body);
@@ -635,6 +678,235 @@ async function dealChecks(admin: Client, staff: Client) {
   check("assign: the team can hand a case to another admin, who is told", (await staff.post(`/api/cases/${c5}/assign`, { adminId: (await admin.get("/api/auth/me")).body.id })).status === 200 && (await note(admin)).some((item: any) => item.title === "A rental case was given to you"));
   check("assign: a renter or a non-admin cannot be chosen (400)", (await staff.post(`/api/cases/${c5}/assign`, { adminId: renter.id })).status === 400);
   await staff.post(`/api/cases/${c5}/close`, { reason: "The renter changed plans.", keepAdvance: true });
+
+  // ── 11. The accountant: who may do what
+  check("accountant: cannot run the admin side (403)", (await accountant.get("/api/users")).status === 403 && (await accountant.post(`/api/cases/${c5}/take`)).status === 403 && (await accountant.get("/api/audit-logs")).status === 403 && (await accountant.get("/api/cases/earnings")).status === 403);
+  check("accountant: an admin, a renter and an owner cannot open the books (403)", (await staff.get("/api/finance/overview")).status === 403 && (await renter.client.get("/api/finance/overview")).status === 403 && (await owner.client.get("/api/finance/invoices")).status === 403 && (await new Client().get("/api/finance/overview")).status === 401);
+  const asAccountant = await accountant.get(`/api/cases/${cid}`);
+  check("accountant: sees any case with its money, but cannot run the deal", asAccountant.status === 200 && asAccountant.body.view === "finance" && asAccountant.body.payments.length === 3 && !asAccountant.body.actions.includes("take") && !asAccountant.body.actions.includes("finalize") && (await accountant.post(`/api/cases/${cid}/offer`, {})).status === 403);
+  check("accountant: can write in the team notes only", (await accountant.post(`/api/cases/${cid}/messages`, { thread: "internal", body: "Advance matched to the BDO statement." })).status === 201 && (await accountant.post(`/api/cases/${cid}/messages`, { thread: "renter", body: "Hello" })).status === 403);
+  check("accountant: the case list shows all cases", (await accountant.get("/api/cases?view=all&pageSize=100")).body?.total >= 5);
+
+  // ── 12. Matching payments to the statement
+  const firstAdvance = await prisma.casePayment.findFirstOrThrow({ where: { caseId: cid, kind: "advance" } });
+  const toMatch = await accountant.get("/api/finance/reconciliation?state=unchecked&source=deal&pageSize=100");
+  check("reconcile: the advance is waiting to be matched", toMatch.body?.items?.some((row: any) => row.id === firstAdvance.id && row.kind === "advance") && toMatch.body.totals.in >= 20000, toMatch.body?.totals);
+  check("reconcile: the accountant was told to check the advance", (await note(accountant)).some((item: any) => item.title === "An advance to check"));
+  check("reconcile: confirming needs the statement reference (422)", (await accountant.post(`/api/finance/reconciliation/deal/${firstAdvance.id}`, { result: "Confirmed" })).status === 422);
+  check("reconcile: the accountant confirms it", (await accountant.post(`/api/finance/reconciliation/deal/${firstAdvance.id}`, { result: "Confirmed", statementRef: "GCash Jan 2027 line 12" })).status === 200 && (await prisma.casePayment.findUniqueOrThrow({ where: { id: firstAdvance.id } })).check === "Confirmed");
+  check("reconcile: it is no longer waiting, and shows who matched it", !(await accountant.get("/api/finance/reconciliation?state=unchecked&source=deal&pageSize=100")).body.items.some((row: any) => row.id === firstAdvance.id) && (await accountant.get("/api/finance/reconciliation?state=confirmed&source=deal&pageSize=100")).body.items.some((row: any) => row.id === firstAdvance.id && row.checkedBy === "Smoke Accountant"));
+  check("reconcile: the case shows the match to the team but not to the renter", (await staff.get(`/api/cases/${cid}`)).body.payments.find((p: any) => p.id === firstAdvance.id).check === "Confirmed" && !JSON.stringify((await renter.client.get(`/api/cases/${cid}`)).body).includes("GCash Jan 2027"));
+  const c3Refund = await prisma.casePayment.findFirstOrThrow({ where: { caseId: c3, kind: "refund" } });
+  check("reconcile: a refund still waiting for approval cannot be matched (404)", (await accountant.post(`/api/finance/reconciliation/deal/${c3Refund.id}`, { result: "Confirmed", statementRef: "x" })).status === 409);
+
+  // ── 13. Refund approvals: reject, and the accountant paying out directly
+  check("approval: rejecting needs a reason (422)", (await accountant.post(`/api/finance/approvals/${c3Refund.id}`, { decision: "reject" })).status === 422);
+  check("approval: a rejected refund frees the money again, and the admin is told", (await accountant.post(`/api/finance/approvals/${c3Refund.id}`, { decision: "reject", note: "The renter asked to keep the advance for another home." })).status === 200 && (await staff.get(`/api/cases/${c3}`)).body.money.held === 18000 && (await note(staff)).some((item: any) => item.title === "Your refund was not approved"));
+  const direct = await accountant.post(`/api/cases/${c4}/refund`, { amount: 18000, method: "cash", note: "Paid at the office" });
+  check("approval: the accountant paying a refund out records it as approved at once", direct.status === 201 && direct.body.money.refunded === 18000 && direct.body.money.held === 0 && direct.body.payments.at(-1).approval === "Approved", direct.body?.money);
+  check("approval: the earnings report only counts approved refunds", (await admin.get("/api/cases/earnings")).body?.totals?.refunded >= 33000);
+
+  // ── 14. Rent bills
+  const tenancyId = done.body.tenancyId as string;
+  const first = await accountant.get("/api/finance/invoices?status=all&q=Smoke%20drenter");
+  const firstBill = first.body?.items?.find((row: any) => row.period === "2027-01");
+  const rentShare = Math.round((20000 * 27 / 31) * 100) / 100;
+  check("bills: finishing a deal made the first month's bill, charged by the days lived in the home", Boolean(firstBill) && firstBill.total === rentShare && firstBill.items[0].label.includes("27 of 31"), firstBill);
+  check("bills: the rest of the advance (17,000) already paid it, and the payment is matched", firstBill.paid === 17000 && firstBill.balance === Math.round((rentShare - 17000) * 100) / 100 && firstBill.status === "PartiallyPaid" && firstBill.payments[0].check === "Confirmed" && firstBill.payments[0].reference === "Advance applied", firstBill);
+  check("bills: the tenant was told about it", (await note(renter.client)).some((item: any) => item.type === "invoice.new" && item.link === `/my-bills/${firstBill.id}`));
+  await accountant.post("/api/finance/invoices/generate", { period: "2027-01" });
+  check("bills: the same month cannot be billed twice", (await accountant.post("/api/finance/invoices/generate", { period: "2027-01" })).body?.created === 0 && (await accountant.get("/api/finance/invoices?status=all&q=Smoke%20drenter&period=2027-01")).body.total === 1);
+  const feb = await accountant.post("/api/finance/invoices/generate", { period: "2027-02" });
+  const febBill = (await accountant.get("/api/finance/invoices?status=all&q=Smoke%20drenter&period=2027-02")).body?.items?.[0];
+  check("bills: a full month is billed in full, and running it again adds nothing", feb.body?.created >= 1 && febBill?.total === 20000 && febBill.dueDate === "2027-02-05" && (await accountant.post("/api/finance/invoices/generate", { period: "2027-02" })).body.created === 0, febBill);
+  check("bills: a wrong month format is refused (400)", (await accountant.post("/api/finance/invoices/generate", { period: "February" })).status === 400);
+  check("bills: the tenant sees their own bills, without the accountant's notes", (await renter.client.get("/api/bills")).body?.items?.length >= 2 && !JSON.stringify((await renter.client.get(`/api/bills/${firstBill.id}`)).body).includes("statementRef") && !JSON.stringify((await renter.client.get(`/api/bills/${firstBill.id}`)).body).includes("Advance applied matched"));
+  check("bills: nobody else can open it (404)", (await stranger.client.get(`/api/bills/${firstBill.id}`)).status === 404 && (await owner.client.get(`/api/bills/${firstBill.id}`)).status === 404 && (await stranger.client.get("/api/bills")).body?.items?.length === 0);
+
+  const payBill = (id: string, body: unknown) => accountant.post(`/api/finance/invoices/${id}/payments`, body);
+  check("pay: more than is owed is refused (422)", (await payBill(firstBill.id, { amount: 5000, method: "cash" })).status === 422);
+  check("pay: a bank or GCash payment needs its reference (422)", (await payBill(firstBill.id, { amount: firstBill.balance, method: "gcash" })).status === 422);
+  check("pay: a payment dated in the future is refused (422)", (await payBill(firstBill.id, { amount: 100, method: "cash", receivedAt: "2999-01-01" })).status === 422);
+  const paid = await payBill(firstBill.id, { amount: firstBill.balance, method: "gcash", reference: "GC-77881" });
+  check("pay: paying the balance closes the bill, and the tenant is told", paid.status === 201 && paid.body.status === "Paid" && paid.body.balance === 0 && (await note(renter.client)).some((item: any) => item.title === "Your bill is paid"), paid.body);
+  check("pay: nothing more can be paid on it (409)", (await payBill(firstBill.id, { amount: 1, method: "cash" })).status === 409);
+  const gcash = paid.body.payments.find((p: any) => p.reference === "GC-77881");
+  check("pay: disputing a payment takes it off what counts as paid", (await accountant.post(`/api/finance/reconciliation/rent/${gcash.id}`, { result: "Disputed" })).status === 200 && (await accountant.get(`/api/finance/invoices/${firstBill.id}`)).body.status === "PartiallyPaid");
+  check("pay: confirming it again brings it back", (await accountant.post(`/api/finance/reconciliation/rent/${gcash.id}`, { result: "Confirmed", statementRef: "GCash Jan 2027 line 3" })).status === 200 && (await accountant.get(`/api/finance/invoices/${firstBill.id}`)).body.status === "Paid");
+  check("pay: a bill with payments cannot be cancelled (409)", (await accountant.post(`/api/finance/invoices/${firstBill.id}/void`, { reason: "Entered by mistake" })).status === 409);
+
+  // Late fees: only after the grace days, once.
+  await prisma.invoice.update({ where: { id: febBill.id }, data: { dueDate: new Date(Date.now() - 20 * 86_400_000) } });
+  const fees = await accountant.post("/api/finance/invoices/late-fees");
+  const lateBill = (await accountant.get(`/api/finance/invoices/${febBill.id}`)).body;
+  check("late fee: a bill past its grace days gets the fee once (5% of the rent)", fees.body?.charged >= 1 && lateBill.items.some((item: any) => item.kind === "late_fee" && item.amount === 1000) && lateBill.total === 21000 && lateBill.overdue === true, lateBill);
+  check("late fee: running it again adds nothing", (await accountant.post("/api/finance/invoices/late-fees")).body?.charged === 0);
+  check("late fee: the tenant is told", (await note(renter.client)).some((item: any) => item.title === "A late fee was added to your bill"));
+  check("late fee: the accountant can remove it (a waiver), but not the rent line", (await accountant.delete(`/api/finance/invoices/${febBill.id}/items/${lateBill.items.find((item: any) => item.kind === "late_fee").id}`)).body?.total === 20000 && (await accountant.delete(`/api/finance/invoices/${febBill.id}/items/${lateBill.items.find((item: any) => item.kind === "rent").id}`)).status === 409);
+
+  // One-off bills and adjustments
+  const oneOff = { tenancyId, title: "Repair of the bedroom door", dueDate: "2027-03-10", items: [{ kind: "service", label: "Door repair", amount: 1800 }] };
+  check("one-off: a negative amount that is not an adjustment is refused (422)", (await accountant.post("/api/finance/invoices", { ...oneOff, items: [{ kind: "service", label: "Door repair", amount: -5 }] })).status === 422);
+  check("one-off: a bill that adds up to nothing is refused (422)", (await accountant.post("/api/finance/invoices", { ...oneOff, items: [{ kind: "service", label: "Door repair", amount: 100 }, { kind: "adjustment", label: "Goodwill", amount: -100 }] })).status === 422);
+  const extra = await accountant.post("/api/finance/invoices", oneOff);
+  check("one-off: the accountant bills the tenant for a service", extra.status === 201 && extra.body.period === null && extra.body.total === 1800 && (await accountant.get("/api/finance/tenancies?q=Smoke%20drenter")).body?.some((row: any) => row.id === tenancyId));
+  const adjusted = await accountant.post(`/api/finance/invoices/${extra.body.id}/items`, { kind: "adjustment", label: "Goodwill discount agreed with the owner", amount: -300 });
+  check("one-off: a discount is a visible line, not an edit", adjusted.status === 201 && adjusted.body.total === 1500 && adjusted.body.items.length === 2, adjusted.body);
+  await payBill(extra.body.id, { amount: 1000, method: "cash" });
+  check("one-off: the bill cannot be reduced below what is already paid (409)", (await accountant.post(`/api/finance/invoices/${extra.body.id}/items`, { kind: "adjustment", label: "Another discount", amount: -600 })).status === 409);
+  const cancelMe = await accountant.post("/api/finance/invoices", { ...oneOff, title: "Billed to the wrong home" });
+  const voided = await accountant.post(`/api/finance/invoices/${cancelMe.body.id}/void`, { reason: "Billed to the wrong home." });
+  check("one-off: an unpaid bill can be cancelled with a reason, and then takes no payment", voided.status === 200 && voided.body.status === "Void" && voided.body.balance === 0 && (await payBill(cancelMe.body.id, { amount: 10, method: "cash" })).status === 409 && !(await renter.client.get("/api/bills")).body.items.some((item: any) => item.id === cancelMe.body.id));
+  check("one-off: a reminder reaches the tenant", (await accountant.post(`/api/finance/invoices/${extra.body.id}/remind`)).status === 200 && (await note(renter.client)).some((item: any) => item.title === "A reminder about your bill"));
+
+  // Numbers for the accountant
+  const view = await accountant.get("/api/finance/overview");
+  check("overview: the accountant sees what is billed, collected, owing and overdue", view.status === 200 && view.body.byMonth.length === 6 && view.body.outstanding > 0 && view.body.overdue.count >= 1 && typeof view.body.collectedThisMonth === "number" && view.body.refundsAwaiting.count >= 0, view.body);
+  check("overview: the menu numbers add up", (await accountant.get("/api/finance/summary")).body?.overdue >= 1);
+  const settingsNow = await accountant.get("/api/finance/settings");
+  check("settings: defaults are there, wrong values are refused (400), and a change is kept", settingsNow.body?.lateFeePercent === 5 && (await accountant.put("/api/finance/settings", { ...settingsNow.body, lateFeePercent: 99 })).status === 400 && (await accountant.put("/api/finance/settings", { ...settingsNow.body, graceDays: 7 })).body?.graceDays === 7 && (await accountant.put("/api/finance/settings", settingsNow.body)).body?.graceDays === 5);
+  const csv = await accountant.get("/api/finance/export?state=all");
+  check("export: the statement can be downloaded as a spreadsheet file", csv.status === 200 && csv.headers.get("content-type")?.includes("text/csv") && csv.raw.startsWith("Date,Type,Who") && csv.raw.includes("GC-77881") && csv.raw.includes("BDO-REFUND-1"));
+  check("reconcile: confirming many payments at once against one statement", (await accountant.post("/api/finance/reconciliation/bulk", { items: [{ source: "rent", id: (await prisma.invoicePayment.findFirstOrThrow({ where: { invoiceId: extra.body.id } })).id }], statementRef: "Cash book Jan 2027" })).body?.confirmed === 1);
+
+  // ── 15. Listing numbers for owners: shown, opened, asked about
+  const counted = (await owner.client.post(`/api/properties/${pid}/units`, aUnit("401"))).body;
+  const countedPublic = await fetch(`${BASE}/api/public/listings/${counted.id}`, { headers: { "user-agent": "Googlebot/2.1" } });
+  check("counts: a new home is visible and nothing has been counted yet", countedPublic.status === 200);
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 400));
+  const visitorHeaders = (agent: string) => ({ "user-agent": agent });
+  const bot = await fetch(`${BASE}/api/public/listings?city=${encodeURIComponent("Deal City")}`, { headers: visitorHeaders("Googlebot/2.1") });
+  await settle();
+  const before = (await owner.client.get("/api/owner/stats")).body;
+  check("counts: a search engine robot is not counted", bot.status === 200 && before.byUnit[counted.id].allTime.impressions === 0 && before.byUnit[counted.id].allTime.views === 0, before.byUnit[counted.id]);
+  await fetch(`${BASE}/api/public/listings?city=${encodeURIComponent("Deal City")}`, { headers: visitorHeaders("Mozilla/5.0 Safari") });
+  await settle();
+  const listed = (await owner.client.get("/api/owner/stats")).body;
+  check("counts: showing in a search result counts one impression", listed.byUnit[counted.id].allTime.impressions === 1 && listed.byUnit[counted.id].recent.impressions === 1, listed.byUnit[counted.id]);
+  await fetch(`${BASE}/api/public/listings?city=${encodeURIComponent("Deal City")}`, { headers: visitorHeaders("Mozilla/5.0 Safari") });
+  await settle();
+  check("counts: the same visitor refreshing does not count again", (await owner.client.get("/api/owner/stats")).body.byUnit[counted.id].allTime.impressions === 1);
+  await fetch(`${BASE}/api/public/listings/${counted.id}`, { headers: visitorHeaders("Mozilla/5.0 Safari") });
+  await owner.client.get(`/api/public/listings/${counted.id}`);
+  await settle();
+  const opened = (await owner.client.get("/api/owner/stats")).body;
+  check("counts: opening the page counts one view, and the owner looking at their own home does not", opened.byUnit[counted.id].allTime.views === 1, opened.byUnit[counted.id]);
+  const enquiry = await renter.client.post(`/api/units/${counted.id}/rent-requests`, { message: "Is it still available?" });
+  const askedStats = (await owner.client.get("/api/owner/stats")).body;
+  check("counts: a rent request counts as one enquiry, even before the owner is told", enquiry.status === 201 && askedStats.byUnit[counted.id].allTime.enquiries === 1 && askedStats.byProperty[pid].allTime.enquiries >= 2, askedStats.byUnit[counted.id]);
+  check("counts: the totals add up over the owner's homes and only count numbers", askedStats.total.allTime.enquiries === Object.values(askedStats.byProperty).reduce((sum: number, row: any) => sum + row.allTime.enquiries, 0) && Object.keys(askedStats.byUnit[counted.id].allTime).sort().join() === "enquiries,impressions,views");
+  check("counts: another owner sees none of it, and a visitor cannot ask", (await stranger.client.get("/api/owner/stats")).body?.total?.allTime?.impressions === 0 && (await new Client().get("/api/owner/stats")).status === 401);
+  check("counts: a window can be chosen (1 to 365 days)", (await owner.client.get("/api/owner/stats?days=7")).body?.days === 7 && (await owner.client.get("/api/owner/stats?days=0")).status === 400);
+
+  // ── 16. A tenant says they paid
+  const original = (await accountant.get("/api/finance/settings")).body;
+  await accountant.put("/api/finance/settings", { ...original, payInstructions: "GCash 0917 000 0000 (RentEasy). Put your unit number in the message." });
+  check("claim: the bill shows where to send the money", (await renter.client.get(`/api/bills/${febBill.id}`)).body?.payInstructions?.includes("GCash 0917") && (await renter.client.get("/api/bills")).body?.payInstructions?.includes("GCash 0917"));
+  check("claim: a bank or GCash claim needs its reference (422)", (await renter.client.post(`/api/bills/${febBill.id}/paid`, { amount: 5000, method: "gcash" })).status === 422);
+  check("claim: more than is owed is refused (422)", (await renter.client.post(`/api/bills/${febBill.id}/paid`, { amount: 99999, method: "gcash", reference: "GC-1" })).status === 422);
+  check("claim: another person cannot claim on this bill (404)", (await stranger.client.post(`/api/bills/${febBill.id}/paid`, { amount: 100, method: "cash" })).status === 404);
+  const claim = await renter.client.post(`/api/bills/${febBill.id}/paid`, { amount: 12000, method: "gcash", reference: "GC-CLAIM-9", paidOn: "2026-12-01" });
+  check("claim: the tenant tells us, and it waits instead of counting", claim.status === 201 && claim.body.paid === 0 && claim.body.balance === 20000 && claim.body.payments.at(-1).state === "waiting", claim.body);
+  check("claim: the accountant is told, and it is in the list to match", (await note(accountant)).some((item: any) => item.type === "invoice.claimed") && (await accountant.get("/api/finance/reconciliation?state=unchecked&source=rent&pageSize=100")).body.items.some((row: any) => row.reference === "GC-CLAIM-9") && (await accountant.get("/api/finance/summary")).body.claimed >= 1);
+  check("claim: the same reference cannot be sent twice (409)", (await renter.client.post(`/api/bills/${febBill.id}/paid`, { amount: 100, method: "gcash", reference: "gc-claim-9" })).status === 409);
+  const claimId = claim.body.payments.at(-1).id;
+  check("claim: matching it against the statement makes it count", (await accountant.post(`/api/finance/reconciliation/rent/${claimId}`, { result: "Confirmed", statementRef: "GCash Dec 2026 line 41" })).status === 200 && (await renter.client.get(`/api/bills/${febBill.id}`)).body.paid === 12000 && (await renter.client.get(`/api/bills/${febBill.id}`)).body.payments.at(-1).state === "counted");
+  const claim2 = await renter.client.post(`/api/bills/${febBill.id}/paid`, { amount: 3000, method: "cash" });
+  check("claim: one that is not found in the statement is rejected and never counts", claim2.status === 201 && (await accountant.post(`/api/finance/reconciliation/rent/${claim2.body.payments.at(-1).id}`, { result: "Disputed" })).status === 200 && (await renter.client.get(`/api/bills/${febBill.id}`)).body.paid === 12000 && (await renter.client.get(`/api/bills/${febBill.id}`)).body.payments.at(-1).state === "rejected");
+
+  // ── 17. Paying the owner
+  const ownerMe = owner.id as string;
+  await accountant.put("/api/finance/settings", { ...original, mgmtFeeValue: 0 });
+  check("payout: nobody is paid out before RentEasy's fee is chosen (422)", (await accountant.post("/api/finance/payouts/generate", { period: "2026-12" })).status === 422);
+  check("payout: a fee over 50 percent or a bad day is refused (400)", (await accountant.put("/api/finance/settings", { ...original, mgmtFeeMode: "percent", mgmtFeeValue: 80 })).status === 400 && (await accountant.put("/api/finance/settings", { ...original, mgmtFeeMode: "percent", mgmtFeeValue: 10, payoutDay: 31 })).status === 400);
+  await accountant.put("/api/finance/settings", { ...original, mgmtFeeMode: "percent", mgmtFeeValue: 10, payoutDay: 5 });
+  check("payout: only the accountant can make payouts (403)", (await staff.post("/api/finance/payouts/generate", { period: "2026-12" })).status === 403 && (await owner.client.get("/api/finance/payouts")).status === 403);
+  const before17 = (await owner.client.get("/api/owner/money")).body;
+  check("payout: before it is made, the owner sees what is on its way, less the fee", before17.onItsWay.feeSet === true && before17.onItsWay.rent > 0 && before17.onItsWay.fee < 0 && before17.payouts.length === 0 && before17.feeText.includes("10%"), before17);
+  const made = await accountant.post("/api/finance/payouts/generate", { period: "2026-12" });
+  const draft = (await accountant.get("/api/finance/payouts?status=Draft")).body.items.find((row: any) => row.owner.id === ownerMe);
+  check("payout: a draft is made for the owner from rent that was matched to the statement", made.body?.created >= 1 && Boolean(draft) && draft.status === "Draft" && draft.rent > 0 && Math.abs(draft.fee + draft.rent / 10) < 0.011 && Math.abs(draft.net - (draft.rent + draft.fee)) < 0.011, draft);
+  check("payout: rent that is only claimed, and money held for a deal, are not in it", !draft.lines.some((line: any) => /GC-CLAIM/.test(line.label)) && draft.lines.filter((line: any) => line.kind === "rent").length >= 2 && Math.abs(draft.rent - (rentShare + 12000)) < 0.02, draft);
+  check("payout: making it again changes nothing", (await accountant.post("/api/finance/payouts/generate", { period: "2026-12" })).body?.created === 0 && (await accountant.get(`/api/finance/payouts/${draft.id}`)).body.net === draft.net);
+  const costed = await accountant.post(`/api/finance/payouts/${draft.id}/lines`, { label: "Door repair paid by RentEasy", amount: -500 });
+  check("payout: a cost RentEasy paid for the owner is taken off, as a visible line", costed.status === 201 && costed.body.net === Math.round((draft.net - 500) * 100) / 100 && costed.body.lines.some((line: any) => line.kind === "adjustment" && line.amount === -500), costed.body);
+  check("payout: the cost survives making the payout again", (await accountant.post("/api/finance/payouts/generate", { period: "2026-12" })).status === 200 && (await accountant.get(`/api/finance/payouts/${draft.id}`)).body.adjustments === -500);
+  const current = (await accountant.get(`/api/finance/payouts/${draft.id}`)).body;
+  const costLine = current.lines.find((line: any) => line.kind === "adjustment");
+  const rentLine = current.lines.find((line: any) => line.kind === "rent");
+  check("payout: only costs can be removed by hand, not rent or fee lines (422)", (await accountant.delete(`/api/finance/payouts/${draft.id}/lines/${rentLine.id}`)).status === 422 && (await accountant.delete(`/api/finance/payouts/${draft.id}/lines/${costLine.id}`)).body?.net === draft.net);
+  check("payout: the owner cannot see a draft statement (404)", (await owner.client.get(`/api/owner/money/${draft.id}`)).status === 404 && (await stranger.client.get("/api/owner/money")).body?.onItsWay?.net === 0);
+  check("payout: paying needs the transfer reference, and an admin cannot pay (400, 403)", (await accountant.post(`/api/finance/payouts/${draft.id}/pay`, { method: "bank" })).status === 400 && (await staff.post(`/api/finance/payouts/${draft.id}/pay`, { method: "bank", reference: "X1" })).status === 403);
+  await accountant.put("/api/finance/settings", { ...original, mgmtFeeMode: "percent", mgmtFeeValue: 10, payoutDay: 5, payoutSuperAdminLimit: 1 });
+  check("payout: a large payout needs a super admin when a limit is set (403)", (await accountant.post(`/api/finance/payouts/${draft.id}/pay`, { method: "bank", reference: "BDO-OUT-1" })).status === 403);
+  await accountant.put("/api/finance/settings", { ...original, mgmtFeeMode: "percent", mgmtFeeValue: 10, payoutDay: 5, payoutSuperAdminLimit: 0 });
+  const payout = await accountant.post(`/api/finance/payouts/${draft.id}/pay`, { method: "bank", reference: "BDO-OUT-1" });
+  check("payout: the accountant pays the owner and records how", payout.status === 200 && payout.body.status === "Paid" && payout.body.reference === "BDO-OUT-1" && payout.body.paidBy === "Smoke Accountant", payout.body);
+  check("payout: the owner is told and sees a statement with every line", (await note(owner.client)).some((item: any) => item.title === "Your rent payout was sent") && (await owner.client.get(`/api/owner/money/${draft.id}`)).body?.lines?.length >= 2 && !JSON.stringify((await owner.client.get(`/api/owner/money/${draft.id}`)).body).includes("owner\":{"));
+  const after17 = (await owner.client.get("/api/owner/money")).body;
+  check("payout: the owner's page now shows what was paid, and nothing more on its way", after17.payouts.length === 1 && after17.paidTotal === draft.net && after17.onItsWay.net === 0, after17);
+  check("payout: it cannot be paid or changed again (409)", (await accountant.post(`/api/finance/payouts/${draft.id}/pay`, { method: "bank", reference: "BDO-OUT-2" })).status === 409 && (await accountant.post(`/api/finance/payouts/${draft.id}/lines`, { label: "Late cost", amount: -1 })).status === 409 && (await accountant.delete(`/api/finance/payouts/${draft.id}`)).status === 409);
+  const paidOutPayment = await prisma.payoutLine.findFirstOrThrow({ where: { payoutId: draft.id, kind: "rent" } });
+  check("payout: a payment that was paid out cannot be un-matched (409)", (await accountant.post(`/api/finance/reconciliation/rent/${paidOutPayment.invoicePaymentId}`, { result: "Disputed" })).status === 409);
+  check("payout: a payment is never paid out twice, even for a later month", (await accountant.post("/api/finance/payouts/generate", { period: "2027-01" })).status === 200 && (await owner.client.get("/api/owner/money")).body.onItsWay.net === 0 && !(await accountant.get("/api/finance/payouts?status=Draft")).body.items.some((row: any) => row.owner.id === ownerMe));
+  // A repair RentEasy paid for the owner comes off their payout, once.
+  const dealTenancy = await prisma.tenancy.findFirstOrThrow({ where: { id: tenancyId }, select: { id: true, unitId: true, tenantId: true } });
+  const fix = await prisma.maintenanceRequest.create({ data: { tenancyId: dealTenancy.id, unitId: dealTenancy.unitId, reportedById: dealTenancy.tenantId, category: "plumbing", title: "Leaking pipe under the sink", description: "Drips all day long.", status: "Acknowledged" } });
+  await staff.post(`/api/maintenance/${fix.id}/estimate`, { amount: 1200 });
+  await staff.post(`/api/maintenance/${fix.id}/cost`, { amount: 1200, payer: "owner" });
+  check("repair payout: before a payout is made, the owner already sees the repair on its way off", (await owner.client.get("/api/owner/money")).body.onItsWay.adjustments === -1200);
+  await accountant.post("/api/finance/payouts/generate", { period: "2027-01" });
+  const repairDraft = (await accountant.get("/api/finance/payouts?status=Draft")).body.items.find((row: any) => row.owner.id === ownerMe);
+  check("repair payout: the cost is a line on the next payout, and cannot be paid while the rent is smaller than the cost (422)", Boolean(repairDraft) && repairDraft.lines.some((line: any) => line.kind === "repair" && line.amount === -1200) && repairDraft.net === -1200 && (await accountant.post(`/api/finance/payouts/${repairDraft.id}/pay`, { method: "bank", reference: "BDO-X" })).status === 422, repairDraft);
+  check("repair payout: making it again does not charge it twice", (await accountant.post("/api/finance/payouts/generate", { period: "2027-01" })).status === 200 && (await accountant.get(`/api/finance/payouts/${repairDraft.id}`)).body.adjustments === -1200);
+  check("repair payout: throwing the draft away frees the repair for next time", (await accountant.delete(`/api/finance/payouts/${repairDraft.id}`)).status === 204 && (await prisma.payoutLine.count({ where: { maintenanceId: fix.id } })) === 0 && (await owner.client.get("/api/owner/money")).body.onItsWay.adjustments === -1200);
+  await prisma.maintenanceRequest.update({ where: { id: fix.id }, data: { cost: null, payer: null } });
+  await accountant.put("/api/finance/settings", original);
+  const fixedFee = await accountant.put("/api/finance/settings", { ...original, mgmtFeeMode: "fixed", mgmtFeeValue: 1500 });
+  check("payout: a fixed fee per home can be chosen instead of a percent", fixedFee.body?.mgmtFeeMode === "fixed" && (await owner.client.get("/api/owner/money")).body.feeText.includes("1,500"));
+  await accountant.put("/api/finance/settings", original);
+
+  // ── 18. Moving out: notice, renewal, and getting the deposit back
+  const dayPlus = (days: number) => new Date(Date.now() + days * 86_400_000).toISOString().slice(0, 10);
+  check("notice: only the tenant of the home can give notice (404)", (await stranger.client.post(`/api/tenancies/${tenancyId}/notice`, { moveOutDate: dayPlus(60) })).status === 404 && (await owner.client.post(`/api/tenancies/${tenancyId}/notice`, { moveOutDate: dayPlus(60) })).status === 404);
+  check("notice: too short a notice is refused with the earliest date (422)", (await renter.client.post(`/api/tenancies/${tenancyId}/notice`, { moveOutDate: dayPlus(10) })).status === 422);
+  const noticed = await renter.client.post(`/api/tenancies/${tenancyId}/notice`, { moveOutDate: dayPlus(45), reason: "Moving to another city for work." });
+  check("notice: the tenant gives notice, and the move-out date becomes the end of the tenancy", noticed.status === 200 && noticed.body.endDate === dayPlus(45) && Boolean(noticed.body.noticeGivenAt), noticed.body);
+  check("notice: the team and the owner are told", (await note(admin)).some((item: any) => item.title === "A tenant gave notice") && (await note(owner.client)).some((item: any) => item.title === "A tenant is moving out") && (await note(renter.client)).some((item: any) => item.title === "We received your notice"));
+  check("notice: the owner does not see the tenant's reason", (await owner.client.get("/api/tenancies?status=Active")).body.items.find((row: any) => row.id === tenancyId)?.noticeReason === null && (await staff.get("/api/tenancies?status=Active&pageSize=100")).body.items.find((row: any) => row.id === tenancyId)?.noticeReason?.includes("another city"));
+  check("notice: the team sees a tenant leaving soon", (await staff.get("/api/tenancies/summary")).body?.leaving >= 1 && (await renter.client.get("/api/tenancies/summary")).status === 403);
+  check("notice: the tenant can take it back", (await renter.client.delete(`/api/tenancies/${tenancyId}/notice`)).body?.noticeGivenAt === null && (await renter.client.delete(`/api/tenancies/${tenancyId}/notice`)).status === 409);
+  check("renewal: the tenant asks to stay and the team is told", (await renter.client.post(`/api/tenancies/${tenancyId}/renewal-request`)).body?.renewalAskedAt && (await note(admin)).some((item: any) => item.title === "A tenant wants to stay") && (await staff.get("/api/tenancies/summary")).body?.renewals >= 1);
+  check("renewal: only the team can renew (403), and the date must be in the future (422)", (await renter.client.post(`/api/tenancies/${tenancyId}/extend`, { endDate: dayPlus(300) })).status === 403 && (await staff.post(`/api/tenancies/${tenancyId}/extend`, { endDate: "2020-01-01" })).status === 422);
+  const renewed = await staff.post(`/api/tenancies/${tenancyId}/extend`, { endDate: dayPlus(365) });
+  check("renewal: the team renews, the request is cleared and the tenant and owner are told", renewed.status === 200 && renewed.body.endDate === dayPlus(365) && renewed.body.renewalAskedAt === null && (await note(renter.client)).some((item: any) => item.title === "Your stay was renewed") && (await note(owner.client)).some((item: any) => item.title === "A tenancy was renewed"));
+
+  const depositBill = await accountant.post("/api/finance/invoices", { tenancyId, title: "Security deposit", dueDate: dayPlus(5), items: [{ kind: "deposit", label: "Security deposit", amount: 40000 }] });
+  check("deposit: the deposit is billed like anything else", depositBill.status === 201 && depositBill.body.items[0].kind === "deposit", depositBill.body);
+  check("deposit: nothing is held until the payment is matched to the statement", (await staff.get(`/api/tenancies/${tenancyId}/deposit`)).body?.held === 0);
+  await accountant.post(`/api/finance/invoices/${depositBill.body.id}/payments`, { amount: 40000, method: "bank", reference: "BDO-DEP-5501", matchedToStatement: true });
+  check("deposit: once matched, RentEasy holds it, and it is not the owner's rent", (await staff.get(`/api/tenancies/${tenancyId}/deposit`)).body?.held === 40000);
+  check("deposit: it cannot be settled before the tenant has moved out (409)", (await staff.post(`/api/tenancies/${tenancyId}/deposit-return`, { items: [] })).status === 409);
+  const startOfStay = (await prisma.tenancy.findUniqueOrThrow({ where: { id: tenancyId } })).startDate.toISOString().slice(0, 10);
+  const endAt = startOfStay > dayPlus(0) ? startOfStay : dayPlus(0);
+  const dueAt = new Date(new Date(endAt).getTime() + 14 * 86_400_000).toISOString().slice(0, 10);
+  const endedNow = await staff.post(`/api/tenancies/${tenancyId}/end`, { endDate: endAt });
+  check("moving out: the team ends the tenancy on the day", endedNow.status === 200 && endedNow.body.status === "Ended", endedNow.body);
+  check("moving out: the team sees a deposit to settle", (await staff.get("/api/tenancies/summary")).body?.toSettle >= 1);
+  check("moving out: deductions cannot be more than the deposit held (422), and each needs a reason (400)", (await staff.post(`/api/tenancies/${tenancyId}/deposit-return`, { items: [{ label: "Repainting", amount: 50000 }] })).status === 422 && (await staff.post(`/api/tenancies/${tenancyId}/deposit-return`, { items: [{ label: "x", amount: 100 }] })).status === 400);
+  const proposed = await staff.post(`/api/tenancies/${tenancyId}/deposit-return`, { items: [{ label: "Broken bathroom mirror", amount: 3000 }, { label: "Unpaid water bill", amount: 1000 }], note: "Checked out together on the last day." });
+  const ret = proposed.body?.depositReturn;
+  check("moving out: the settlement shows held, kept and returned, due 14 days after moving out", proposed.status === 201 && ret.held === 40000 && ret.deductions === 4000 && ret.refund === 36000 && ret.dueDate === dueAt && ret.status === "Proposed" && ret.items.length === 2, ret);
+  check("moving out: the tenant is told with the amounts, and the accountant is told to pay", (await note(renter.client)).some((item: any) => item.title === "Your deposit settlement is ready" && item.message.includes("36,000")) && (await note(accountant)).some((item: any) => item.title === "A deposit is ready to return"));
+  check("moving out: the tenant can see it, the owner cannot", (await renter.client.get("/api/tenancies?pageSize=100")).body.items.find((row: any) => row.id === tenancyId)?.depositReturn?.refund === 36000 && (await owner.client.get("/api/tenancies?pageSize=100")).body.items.find((row: any) => row.id === tenancyId)?.depositReturn === null);
+  const changed = await staff.post(`/api/tenancies/${tenancyId}/deposit-return`, { items: [{ label: "Broken bathroom mirror", amount: 3000 }] });
+  check("moving out: the team can change it until it is paid", changed.body?.depositReturn?.refund === 37000 && changed.body.depositReturn.id === ret.id);
+  check("deposit return: the accountant sees it, others cannot pay it (403)", (await accountant.get("/api/finance/deposits")).body.items.some((row: any) => row.id === ret.id) && (await staff.post(`/api/finance/deposits/${ret.id}/pay`, { method: "bank", reference: "X1" })).status === 403 && (await accountant.get("/api/finance/summary")).body.depositsToReturn >= 1);
+  check("deposit return: the transfer reference is needed (400)", (await accountant.post(`/api/finance/deposits/${ret.id}/pay`, { method: "bank" })).status === 400);
+  const returned = await accountant.post(`/api/finance/deposits/${ret.id}/pay`, { method: "bank", reference: "BDO-REFUND-DEP-1" });
+  check("deposit return: the accountant sends it and the tenant is told", returned.status === 200 && returned.body.status === "Paid" && returned.body.paidBy === "Smoke Accountant" && (await note(renter.client)).some((item: any) => item.title === "Your deposit was returned"), returned.body);
+  check("deposit return: it cannot be paid or changed again (409)", (await accountant.post(`/api/finance/deposits/${ret.id}/pay`, { method: "bank", reference: "BDO-2" })).status === 409 && (await staff.post(`/api/tenancies/${tenancyId}/deposit-return`, { items: [] })).status === 409);
+  await accountant.put("/api/finance/settings", original);
 }
 
 async function run() {
@@ -969,7 +1241,13 @@ async function run() {
 
   await structureChecks(admin, staff);
   await featureChecks(admin, staff);
-  await dealChecks(admin, staff);
+  // The accountant is created by a super admin and keeps the books.
+  const accountantEmail = `${TAG}-accountant@example.test`;
+  check("accountant: an admin cannot create one (403), a super admin can", (await staff.post("/api/users/staff", { email: accountantEmail, fullName: "X", role: "accountant" })).status === 403 && (await admin.post("/api/users/staff", { email: accountantEmail, fullName: "Smoke Accountant", role: "accountant" })).status === 201);
+  const accountant = new Client();
+  await accountant.post("/api/auth/reset-password", { token: await tokenFromMail(accountantEmail, "staff_invite"), password: PASSWORD });
+  check("accountant: can sign in and has the accountant role only (plus user)", (await accountant.post("/api/auth/login", { email: accountantEmail, password: PASSWORD })).body?.roles?.join() === "accountant,user");
+  await dealChecks(admin, staff, accountant);
 
   // ── Email queue
   const tagMails = () => prisma.mailJob.findMany({ where: { toEmail: { contains: TAG } } });
@@ -996,6 +1274,9 @@ async function cleanup() {
   const maintenanceIds = (await prisma.maintenanceRequest.findMany({ where: { OR: [{ reportedById: { in: ids } }, { unit: { propertyId: { in: propertyIds } } }] }, select: { id: true } })).map((m) => m.id);
   const caseIds = (await prisma.rentRequest.findMany({ where: { OR: [{ userId: { in: ids } }, { unit: { propertyId: { in: propertyIds } } }] }, select: { id: true } })).map((c) => c.id);
   const paymentIds = (await prisma.casePayment.findMany({ where: { caseId: { in: caseIds } }, select: { id: true } })).map((p) => p.id);
+  await prisma.depositReturn.deleteMany({ where: { OR: [{ proposedById: { in: ids } }, { tenancy: { tenantId: { in: ids } } }] } });
+  await prisma.payout.deleteMany({ where: { ownerId: { in: ids } } });
+  await prisma.invoice.deleteMany({ where: { OR: [{ tenantId: { in: ids } }, { createdById: { in: ids } }] } });
   await prisma.fileAsset.deleteMany({ where: { OR: [{ caseMessage: { caseId: { in: caseIds } } }, { paymentId: { in: paymentIds } }] } });
   await prisma.casePayment.deleteMany({ where: { caseId: { in: caseIds } } });
   await prisma.caseMessage.deleteMany({ where: { caseId: { in: caseIds } } });

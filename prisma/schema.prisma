@@ -14,6 +14,7 @@ enum Role {
   tenant
   owner
   admin
+  accountant
   super_admin
 }
 
@@ -106,6 +107,21 @@ enum MaintenancePriority {
   urgent
 }
 
+enum RepairApproval {
+  // The team has not priced the job yet.
+  NotAsked
+  // Small enough to go ahead without asking the owner.
+  NotNeeded
+  Asked
+  Approved
+  Declined
+}
+
+enum RepairPayer {
+  owner
+  tenant
+}
+
 enum MaintenanceStatus {
   Open
   Acknowledged
@@ -190,6 +206,44 @@ enum PaymentMethod {
   other
 }
 
+// Did the accountant match a payment to the bank, GCash or Maya statement?
+enum PaymentCheck {
+  Unchecked
+  Confirmed
+  Disputed
+  // The tenant says they paid. It does not count until the accountant has seen it in the statement.
+  Claimed
+}
+
+enum PayoutStatus {
+  Draft
+  Paid
+}
+
+enum PayoutLineKind {
+  rent
+  fee
+  adjustment
+  repair
+}
+
+enum InvoiceStatus {
+  Open
+  PartiallyPaid
+  Paid
+  Void
+}
+
+enum InvoiceItemKind {
+  rent
+  association_dues
+  utility
+  service
+  late_fee
+  deposit
+  adjustment
+}
+
 enum OwnerDecision {
   accepted
   declined
@@ -205,6 +259,11 @@ enum FileKind {
   maintenance_photo
   case_file
   payment_receipt
+}
+
+enum DepositReturnStatus {
+  Proposed
+  Paid
 }
 
 enum TenancyStatus {
@@ -241,7 +300,7 @@ model User {
   phone              String?
   avatarUrl          String?
   dateOfBirth        DateTime?     @db.Date
-  address            String? @db.Text
+  address            String?       @db.Text
   city               String?
   country            String?
   idType             IdType?
@@ -259,34 +318,44 @@ model User {
   createdAt          DateTime      @default(now())
   updatedAt          DateTime      @updatedAt
 
-  roles               UserRole[]
-  properties          Property[]     @relation("PropertyOwner")
-  reviewedProperties  Property[]     @relation("PropertyReviewer")
-  tenancies           Tenancy[]      @relation("TenancyTenant")
-  tenanciesCreated    Tenancy[]      @relation("TenancyCreator")
-  rentRequests        RentRequest[]  @relation("RentRequester")
-  rentRequestsDecided RentRequest[]  @relation("RentRequestDecider")
-  notifications       Notification[]
-  authTokens          AuthToken[]
-  loginDevices        LoginDevice[]
-  files               FileAsset[]
-  auditLogs           AuditLog[]
-  announcements       Announcement[]
-  transfersStarted    OwnershipTransfer[] @relation("TransferInitiator")
-  transfersAsOwner    OwnershipTransfer[] @relation("TransferFrom")
-  transfersAsNewOwner OwnershipTransfer[] @relation("TransferTo")
-  transfersReviewed   OwnershipTransfer[] @relation("TransferReviewer")
-  historyFrom         OwnershipHistory[]  @relation("HistoryFrom")
-  historyTo           OwnershipHistory[]  @relation("HistoryTo")
-  savedHomes          SavedHome[]
-  savedSearches       SavedSearch[]
-  maintenanceReported MaintenanceRequest[] @relation("MaintenanceReporter")
-  maintenanceComments MaintenanceComment[]
-  leasesCreated       Lease[]             @relation("LeaseCreator")
-  leasesAsLandlord    Lease[]             @relation("LeaseLandlord")
-  casesAssigned       RentRequest[]       @relation("CaseAdmin")
-  caseMessages        CaseMessage[]
-  paymentsRecorded    CasePayment[]       @relation("PaymentRecorder")
+  roles                   UserRole[]
+  properties              Property[]           @relation("PropertyOwner")
+  reviewedProperties      Property[]           @relation("PropertyReviewer")
+  tenancies               Tenancy[]            @relation("TenancyTenant")
+  tenanciesCreated        Tenancy[]            @relation("TenancyCreator")
+  rentRequests            RentRequest[]        @relation("RentRequester")
+  rentRequestsDecided     RentRequest[]        @relation("RentRequestDecider")
+  notifications           Notification[]
+  authTokens              AuthToken[]
+  loginDevices            LoginDevice[]
+  files                   FileAsset[]
+  auditLogs               AuditLog[]
+  announcements           Announcement[]
+  transfersStarted        OwnershipTransfer[]  @relation("TransferInitiator")
+  transfersAsOwner        OwnershipTransfer[]  @relation("TransferFrom")
+  transfersAsNewOwner     OwnershipTransfer[]  @relation("TransferTo")
+  transfersReviewed       OwnershipTransfer[]  @relation("TransferReviewer")
+  historyFrom             OwnershipHistory[]   @relation("HistoryFrom")
+  historyTo               OwnershipHistory[]   @relation("HistoryTo")
+  savedHomes              SavedHome[]
+  savedSearches           SavedSearch[]
+  maintenanceReported     MaintenanceRequest[] @relation("MaintenanceReporter")
+  maintenanceComments     MaintenanceComment[]
+  leasesCreated           Lease[]              @relation("LeaseCreator")
+  leasesAsLandlord        Lease[]              @relation("LeaseLandlord")
+  casesAssigned           RentRequest[]        @relation("CaseAdmin")
+  caseMessages            CaseMessage[]
+  paymentsRecorded        CasePayment[]        @relation("PaymentRecorder")
+  paymentsApproved        CasePayment[]        @relation("PaymentApprover")
+  paymentsChecked         CasePayment[]        @relation("PaymentChecker")
+  invoicesAsTenant        Invoice[]            @relation("InvoiceTenant")
+  invoicesCreated         Invoice[]            @relation("InvoiceCreator")
+  payoutsReceived         Payout[]             @relation("PayoutOwner")
+  payoutsMade             Payout[]             @relation("PayoutPayer")
+  depositsPaid            DepositReturn[]      @relation("DepositPayer")
+  depositsProposed        DepositReturn[]      @relation("DepositProposer")
+  invoicePaymentsRecorded InvoicePayment[]     @relation("InvoicePaymentRecorder")
+  invoicePaymentsChecked  InvoicePayment[]     @relation("InvoicePaymentChecker")
 }
 
 model UserRole {
@@ -331,7 +400,7 @@ model Property {
   propertyNumber  Int            @unique @default(autoincrement())
   name            String
   propertyType    PropertyType
-  description     String? @db.Text
+  description     String?        @db.Text
   streetAddress   String
   city            String
   province        String
@@ -348,11 +417,11 @@ model Property {
   buildingName    String?
   associationDues Decimal?       @db.Decimal(12, 2)
   lotArea         Decimal?       @db.Decimal(10, 2)
-  amenities       String   @default("") @db.VarChar(600)
+  amenities       String         @default("") @db.VarChar(600)
   ownerId         String
   owner           User           @relation("PropertyOwner", fields: [ownerId], references: [id])
   approvalStatus  ApprovalStatus @default(Pending)
-  rejectionReason String? @db.Text
+  rejectionReason String?        @db.Text
   submittedAt     DateTime?
   reviewedById    String?
   reviewedBy      User?          @relation("PropertyReviewer", fields: [reviewedById], references: [id])
@@ -361,9 +430,9 @@ model Property {
   createdAt       DateTime       @default(now())
   updatedAt       DateTime       @updatedAt
 
-  units Unit[]
-  files FileAsset[]
-  transfers OwnershipTransfer[]
+  units            Unit[]
+  files            FileAsset[]
+  transfers        OwnershipTransfer[]
   ownershipHistory OwnershipHistory[]
 
   @@index([ownerId])
@@ -372,68 +441,69 @@ model Property {
 }
 
 model Unit {
-  id                 String     @id @default(cuid())
-  unitSerial         Int        @unique @default(autoincrement())
+  id                 String         @id @default(cuid())
+  unitSerial         Int            @unique @default(autoincrement())
   propertyId         String
-  property           Property   @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  property           Property       @relation(fields: [propertyId], references: [id], onDelete: Cascade)
   unitNumber         String
   floor              Int?
   unitType           UnitType
   bedrooms           Int
-  bathrooms          Decimal    @db.Decimal(3, 1)
-  floorArea          Decimal    @db.Decimal(8, 2)
+  bathrooms          Decimal        @db.Decimal(3, 1)
+  floorArea          Decimal        @db.Decimal(8, 2)
   furnishing         Furnishing
-  monthlyRent        Decimal    @db.Decimal(12, 2)
-  securityDeposit    Decimal?   @db.Decimal(12, 2)
+  monthlyRent        Decimal        @db.Decimal(12, 2)
+  securityDeposit    Decimal?       @db.Decimal(12, 2)
   minLeaseMonths     Int?
   noticePeriodMonths Int?
-  utilities          Utilities  @default(NotIncluded)
-  availableFrom      DateTime?  @db.Date
-  petsAllowed        Boolean    @default(false)
-  smokingAllowed     Boolean    @default(false)
-  features           String     @default("") @db.VarChar(600)
+  utilities          Utilities      @default(NotIncluded)
+  availableFrom      DateTime?      @db.Date
+  petsAllowed        Boolean        @default(false)
+  smokingAllowed     Boolean        @default(false)
+  features           String         @default("") @db.VarChar(600)
   commercialUse      CommercialUse?
-  description        String? @db.Text
-  status             UnitStatus @default(Vacant)
-  createdAt          DateTime   @default(now())
-  updatedAt          DateTime   @updatedAt
+  description        String?        @db.Text
+  status             UnitStatus     @default(Vacant)
+  createdAt          DateTime       @default(now())
+  updatedAt          DateTime       @updatedAt
 
   tenancies    Tenancy[]
   rentRequests RentRequest[]
   files        FileAsset[]
   savedBy      SavedHome[]
   maintenance  MaintenanceRequest[]
+  stats        UnitStatDaily[]
 
   @@unique([propertyId, unitNumber])
   @@index([status, monthlyRent])
 }
 
 model FileAsset {
-  id           String    @id @default(cuid())
-  kind         FileKind
-  isPrivate    Boolean   @default(false)
-  storagePath  String
-  thumbPath    String?
-  originalName String
-  mimeType     String
-  sizeBytes    Int
-  isCover      Boolean   @default(false)
-  sortOrder    Int       @default(0)
-  propertyId   String?
-  property     Property? @relation(fields: [propertyId], references: [id], onDelete: Cascade)
-  unitId       String?
-  unit         Unit?     @relation(fields: [unitId], references: [id], onDelete: Cascade)
-  userId       String?
-  user         User?     @relation(fields: [userId], references: [id], onDelete: Cascade)
-  transferId   String?
-  transfer     OwnershipTransfer? @relation(fields: [transferId], references: [id], onDelete: Cascade)
+  id            String              @id @default(cuid())
+  kind          FileKind
+  isPrivate     Boolean             @default(false)
+  storagePath   String
+  thumbPath     String?
+  originalName  String
+  mimeType      String
+  sizeBytes     Int
+  isCover       Boolean             @default(false)
+  sortOrder     Int                 @default(0)
+  propertyId    String?
+  property      Property?           @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  unitId        String?
+  unit          Unit?               @relation(fields: [unitId], references: [id], onDelete: Cascade)
+  userId        String?
+  user          User?               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  transferId    String?
+  transfer      OwnershipTransfer?  @relation(fields: [transferId], references: [id], onDelete: Cascade)
   maintenanceId String?
   maintenance   MaintenanceRequest? @relation(fields: [maintenanceId], references: [id], onDelete: Cascade)
   caseMessageId String?
-  caseMessage   CaseMessage? @relation(fields: [caseMessageId], references: [id], onDelete: Cascade)
+  caseMessage   CaseMessage?        @relation(fields: [caseMessageId], references: [id], onDelete: Cascade)
   paymentId     String?
-  payment       CasePayment? @relation(fields: [paymentId], references: [id], onDelete: Cascade)
-  createdAt    DateTime  @default(now())
+  payment       CasePayment?        @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+  createdAt     DateTime            @default(now())
 
   @@index([transferId])
   @@index([maintenanceId])
@@ -447,21 +517,27 @@ model FileAsset {
 // ───────────────────────── Renting ─────────────────────────
 
 model Tenancy {
-  id          String        @id @default(cuid())
-  unitId      String
-  unit        Unit          @relation(fields: [unitId], references: [id])
-  tenantId    String
-  tenant      User          @relation("TenancyTenant", fields: [tenantId], references: [id])
-  startDate   DateTime      @db.Date
-  endDate     DateTime?     @db.Date
-  status      TenancyStatus @default(Active)
-  createdById String
-  createdBy   User          @relation("TenancyCreator", fields: [createdById], references: [id])
-  createdAt   DateTime      @default(now())
-  updatedAt   DateTime      @updatedAt
+  id             String        @id @default(cuid())
+  unitId         String
+  unit           Unit          @relation(fields: [unitId], references: [id])
+  tenantId       String
+  tenant         User          @relation("TenancyTenant", fields: [tenantId], references: [id])
+  startDate      DateTime      @db.Date
+  endDate        DateTime?     @db.Date
+  status         TenancyStatus @default(Active)
+  // The tenant gave notice that they are leaving. The end date is the move-out date they chose.
+  noticeGivenAt  DateTime?
+  noticeReason   String?       @db.VarChar(300)
+  renewalAskedAt DateTime?
+  createdById    String
+  createdBy      User          @relation("TenancyCreator", fields: [createdById], references: [id])
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
 
-  maintenance MaintenanceRequest[]
-  lease       Lease?
+  depositReturn DepositReturn?
+  maintenance   MaintenanceRequest[]
+  lease         Lease?
+  invoices      Invoice[]
 
   @@index([tenantId, status])
   @@index([unitId, status])
@@ -473,36 +549,36 @@ model RentRequest {
   unit         Unit              @relation(fields: [unitId], references: [id], onDelete: Cascade)
   userId       String
   user         User              @relation("RentRequester", fields: [userId], references: [id])
-  message      String? @db.Text
+  message      String?           @db.Text
   status       RentRequestStatus @default(Pending)
   decidedById  String?
   decidedBy    User?             @relation("RentRequestDecider", fields: [decidedById], references: [id])
   decidedAt    DateTime?
-  decisionNote String? @db.Text
+  decisionNote String?           @db.Text
   createdAt    DateTime          @default(now())
 
   // How the request is handled by RentEasy: the team takes it, talks to the renter, asks the owner, and finishes the deal.
-  stage             CaseStage     @default(Submitted)
+  stage             CaseStage      @default(Submitted)
   assignedAdminId   String?
-  assignedAdmin     User?         @relation("CaseAdmin", fields: [assignedAdminId], references: [id])
-  moveInDate        DateTime?     @db.Date
+  assignedAdmin     User?          @relation("CaseAdmin", fields: [assignedAdminId], references: [id])
+  moveInDate        DateTime?      @db.Date
   occupants         Int?
   hasPets           Boolean?
-  occupation        String?       @db.VarChar(160)
+  occupation        String?        @db.VarChar(160)
   leaseMonths       Int?
   renterConfirmedAt DateTime?
   offeredAt         DateTime?
-  offerRent         Decimal?      @db.Decimal(12, 2)
-  offerMoveIn       DateTime?     @db.Date
+  offerRent         Decimal?       @db.Decimal(12, 2)
+  offerMoveIn       DateTime?      @db.Date
   offerLeaseMonths  Int?
-  offerNote         String?       @db.Text
+  offerNote         String?        @db.Text
   ownerDecision     OwnerDecision?
   ownerDecidedAt    DateTime?
-  ownerNote         String?       @db.Text
+  ownerNote         String?        @db.Text
   reservedUntil     DateTime?
-  lastActivityAt    DateTime      @default(now())
+  lastActivityAt    DateTime       @default(now())
   nudgedAt          DateTime?
-  closedReason      String?       @db.VarChar(300)
+  closedReason      String?        @db.VarChar(300)
   completedAt       DateTime?
 
   messages CaseMessage[]
@@ -523,7 +599,7 @@ model Notification {
   user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
   type      String
   title     String
-  message   String @db.Text
+  message   String    @db.Text
   link      String?
   readAt    DateTime?
   createdAt DateTime  @default(now())
@@ -534,7 +610,7 @@ model Notification {
 model Announcement {
   id             String   @id @default(cuid())
   title          String
-  message        String @db.Text
+  message        String   @db.Text
   audience       String
   sentById       String
   sentBy         User     @relation(fields: [sentById], references: [id])
@@ -545,13 +621,13 @@ model Announcement {
 model MailJob {
   id        String     @id @default(cuid())
   toEmail   String
-  subject   String @db.VarChar(255)
-  html      String @db.LongText
-  text      String @db.LongText
+  subject   String     @db.VarChar(255)
+  html      String     @db.LongText
+  text      String     @db.LongText
   template  String
   status    MailStatus @default(Queued)
   attempts  Int        @default(0)
-  lastError String? @db.Text
+  lastError String?    @db.Text
   runAt     DateTime   @default(now())
   sentAt    DateTime?
   createdAt DateTime   @default(now())
@@ -562,8 +638,8 @@ model MailJob {
 
 model EmailTemplate {
   key       String   @id
-  subject   String @db.VarChar(255)
-  bodyHtml  String @db.LongText
+  subject   String   @db.VarChar(255)
+  bodyHtml  String   @db.LongText
   updatedAt DateTime @updatedAt
 }
 
@@ -672,6 +748,20 @@ model MaintenanceRequest {
   createdAt    DateTime            @default(now())
   updatedAt    DateTime            @updatedAt
 
+  // RentEasy arranges the work. It prices the job first, and asks the owner when the price is above the limit in settings.
+  estimate        Decimal?       @db.Decimal(12, 2)
+  vendor          String?        @db.VarChar(120)
+  approval        RepairApproval @default(NotAsked)
+  approvalNote    String?        @db.VarChar(300)
+  approvalAt      DateTime?
+  // What the work really cost, and who pays: the owner (taken off the payout) or the tenant (billed, for damage).
+  cost            Decimal?       @db.Decimal(12, 2)
+  payer           RepairPayer?
+  costNote        String?        @db.VarChar(300)
+  costAt          DateTime?
+  chargeInvoiceId String?        @db.VarChar(40)
+  payoutLine      PayoutLine?
+
   comments MaintenanceComment[]
   files    FileAsset[]
 
@@ -769,17 +859,205 @@ model CasePayment {
   recordedBy   User          @relation("PaymentRecorder", fields: [recordedById], references: [id])
   createdAt    DateTime      @default(now())
 
+  // A refund asked for by an admin waits for the accountant to approve it. Everything else is approved when recorded.
+  approval     ApprovalStatus @default(Approved)
+  approvedById String?
+  approvedBy   User?          @relation("PaymentApprover", fields: [approvedById], references: [id], onDelete: SetNull)
+  approvedAt   DateTime?
+  approvalNote String?        @db.VarChar(300)
+  // Reconciliation: matched against the statement by the accountant.
+  check        PaymentCheck   @default(Unchecked)
+  checkedById  String?
+  checkedBy    User?          @relation("PaymentChecker", fields: [checkedById], references: [id], onDelete: SetNull)
+  checkedAt    DateTime?
+  statementRef String?        @db.VarChar(120)
+
   files FileAsset[]
 
   @@index([caseId])
   @@index([kind, receivedAt])
+  @@index([approval])
+  @@index([check])
+}
+
+// ───────────────────────── Rent billing ─────────────────────────
+
+// A bill for a tenant: the monthly rent with dues and services, or a one-off charge. Amounts are copied in when it is made.
+model Invoice {
+  id            String        @id @default(cuid())
+  invoiceNumber Int           @unique @default(autoincrement())
+  tenancyId     String
+  tenancy       Tenancy       @relation(fields: [tenancyId], references: [id])
+  tenantId      String
+  tenant        User          @relation("InvoiceTenant", fields: [tenantId], references: [id])
+  // "2026-12" for the monthly bill, empty for a one-off bill. A tenancy has one bill per month.
+  period        String?       @db.VarChar(7)
+  title         String        @db.VarChar(160)
+  issueDate     DateTime      @db.Date
+  dueDate       DateTime      @db.Date
+  status        InvoiceStatus @default(Open)
+  total         Decimal       @db.Decimal(12, 2)
+  paidTotal     Decimal       @default(0) @db.Decimal(12, 2)
+  note          String?       @db.Text
+  voidReason    String?       @db.VarChar(300)
+  createdById   String
+  createdBy     User          @relation("InvoiceCreator", fields: [createdById], references: [id])
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+
+  items    InvoiceItem[]
+  payments InvoicePayment[]
+
+  @@unique([tenancyId, period])
+  @@index([status, dueDate])
+  @@index([tenantId])
+}
+
+model InvoiceItem {
+  id        String          @id @default(cuid())
+  invoiceId String
+  invoice   Invoice         @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  kind      InvoiceItemKind
+  label     String          @db.VarChar(160)
+  // Negative for a discount or credit.
+  amount    Decimal         @db.Decimal(12, 2)
+  createdAt DateTime        @default(now())
+
+  @@index([invoiceId])
+}
+
+model InvoicePayment {
+  id           String        @id @default(cuid())
+  invoiceId    String
+  invoice      Invoice       @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  amount       Decimal       @db.Decimal(12, 2)
+  method       PaymentMethod
+  reference    String?       @db.VarChar(120)
+  note         String?       @db.VarChar(300)
+  receivedAt   DateTime      @db.Date
+  recordedById String
+  recordedBy   User          @relation("InvoicePaymentRecorder", fields: [recordedById], references: [id])
+  check        PaymentCheck  @default(Unchecked)
+  checkedById  String?
+  checkedBy    User?         @relation("InvoicePaymentChecker", fields: [checkedById], references: [id], onDelete: SetNull)
+  checkedAt    DateTime?
+  statementRef String?       @db.VarChar(120)
+  createdAt    DateTime      @default(now())
+
+  payoutLines PayoutLine[]
+
+  @@index([invoiceId])
+  @@index([check])
+  @@index([receivedAt])
+}
+
+// ───────────────────────── Moving out ─────────────────────────
+
+// The deposit RentEasy held for a tenancy, what is kept for damage or unpaid bills, and what goes back to the tenant.
+model DepositReturn {
+  id           String              @id @default(cuid())
+  tenancyId    String              @unique
+  tenancy      Tenancy             @relation(fields: [tenancyId], references: [id])
+  held         Decimal             @db.Decimal(12, 2)
+  deductions   Decimal             @default(0) @db.Decimal(12, 2)
+  refund       Decimal             @db.Decimal(12, 2)
+  // Move-out date plus 14 days.
+  dueDate      DateTime            @db.Date
+  status       DepositReturnStatus @default(Proposed)
+  note         String?             @db.VarChar(300)
+  method       PaymentMethod?
+  reference    String?             @db.VarChar(120)
+  paidAt       DateTime?           @db.Date
+  paidById     String?
+  paidBy       User?               @relation("DepositPayer", fields: [paidById], references: [id], onDelete: SetNull)
+  proposedById String
+  proposedBy   User                @relation("DepositProposer", fields: [proposedById], references: [id])
+  createdAt    DateTime            @default(now())
+  updatedAt    DateTime            @updatedAt
+
+  items DepositDeduction[]
+
+  @@index([status, dueDate])
+}
+
+model DepositDeduction {
+  id       String        @id @default(cuid())
+  returnId String
+  return   DepositReturn @relation(fields: [returnId], references: [id], onDelete: Cascade)
+  label    String        @db.VarChar(160)
+  amount   Decimal       @db.Decimal(12, 2)
+
+  @@index([returnId])
+}
+
+// ───────────────────────── Owner payouts ─────────────────────────
+
+// What RentEasy pays an owner for one month: the rent it collected, less its fee and any costs it paid for them.
+model Payout {
+  id          String         @id @default(cuid())
+  number      Int            @unique @default(autoincrement())
+  ownerId     String
+  owner       User           @relation("PayoutOwner", fields: [ownerId], references: [id])
+  // "2026-12": rent confirmed up to the end of this month.
+  period      String         @db.VarChar(7)
+  status      PayoutStatus   @default(Draft)
+  rent        Decimal        @default(0) @db.Decimal(12, 2)
+  fee         Decimal        @default(0) @db.Decimal(12, 2)
+  adjustments Decimal        @default(0) @db.Decimal(12, 2)
+  net         Decimal        @default(0) @db.Decimal(12, 2)
+  method      PaymentMethod?
+  reference   String?        @db.VarChar(120)
+  paidAt      DateTime?      @db.Date
+  paidById    String?
+  paidBy      User?          @relation("PayoutPayer", fields: [paidById], references: [id], onDelete: SetNull)
+  note        String?        @db.VarChar(300)
+  createdAt   DateTime       @default(now())
+  updatedAt   DateTime       @updatedAt
+
+  lines PayoutLine[]
+
+  @@unique([ownerId, period])
+  @@index([status, period])
+}
+
+model PayoutLine {
+  id               String              @id @default(cuid())
+  payoutId         String
+  payout           Payout              @relation(fields: [payoutId], references: [id], onDelete: Cascade)
+  kind             PayoutLineKind
+  label            String              @db.VarChar(200)
+  // Money for the owner is positive. Fees and costs are negative.
+  amount           Decimal             @db.Decimal(12, 2)
+  tenancyId        String?
+  // A tenant payment can be paid out only once.
+  invoicePaymentId String?             @unique
+  invoicePayment   InvoicePayment?     @relation(fields: [invoicePaymentId], references: [id], onDelete: SetNull)
+  // A repair cost taken off the owner can be taken off once only.
+  maintenanceId    String?             @unique
+  maintenance      MaintenanceRequest? @relation(fields: [maintenanceId], references: [id], onDelete: SetNull)
+
+  @@index([payoutId])
+}
+
+// ───────────────────────── Listing numbers ─────────────────────────
+
+// How many times a home was shown in a list and opened, per day. Only counts are kept, never who looked.
+model UnitStatDaily {
+  unitId      String
+  unit        Unit     @relation(fields: [unitId], references: [id], onDelete: Cascade)
+  day         DateTime @db.Date
+  impressions Int      @default(0)
+  views       Int      @default(0)
+
+  @@id([unitId, day])
+  @@index([day])
 }
 
 // ───────────────────────── System ─────────────────────────
 
 model SystemSetting {
   key       String   @id
-  value     String @db.Text
+  value     String   @db.Text
   updatedAt DateTime @updatedAt
 }
 

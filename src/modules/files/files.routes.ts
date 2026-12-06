@@ -3,7 +3,7 @@ import { writeAudit } from "../../lib/audit.js";
 import { routeParam } from "../../lib/http.js";
 import { badRequest, conflict, notFound } from "../../lib/errors.js";
 import { prisma } from "../../lib/prisma.js";
-import { currentUser, isStaff, requireAuth, type AuthUser } from "../../middleware/auth.js";
+import { currentUser, isAccountant, isStaff, requireAuth, type AuthUser } from "../../middleware/auth.js";
 import { removeStoredFiles, resolveStoredPath, serializeFile } from "../../services/files.js";
 import { MIN_PROPERTY_PHOTOS } from "../../services/propertyAccess.js";
 
@@ -33,7 +33,7 @@ async function loadAccessibleFile(user: AuthUser, fileId: string) {
   }
   // A receipt is for the renter who paid and the team.
   if (asset.payment) {
-    if (!isStaff(user) && asset.payment.case.userId !== user.id) throw notFound("File not found");
+    if (!isStaff(user) && !isAccountant(user) && asset.payment.case.userId !== user.id) throw notFound("File not found");
     return asset;
   }
   // Photos of a problem are for the tenant, the owner of the home and the team.

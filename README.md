@@ -27,14 +27,14 @@ After a migration, restart the dev server so it loads the new Prisma client.
 
 ## Roles
 
-Only the staff roles are managed by hand: `admin` and `super_admin`. Everyone is a `user`. **Owner and tenant are automatic labels**: a person is an owner while they own an approved property and a tenant while they have an active tenancy, so nobody sets them manually (the API answers 400 if you try). Roles add together, so one person can be user, owner and tenant at once.
+Only the staff roles are managed by hand: `admin`, `accountant` and `super_admin`. Everyone is a `user`. **Owner and tenant are automatic labels**: a person is an owner while they own an approved property and a tenant while they have an active tenancy, so nobody sets them manually (the API answers 400 if you try). Roles add together, so one person can be user, owner and tenant at once.
 
 | Role | How it is obtained |
 | --- | --- |
 | user | Automatically at registration |
 | owner | Automatically when an admin approves their first property, or when an ownership transfer to them completes; removed when they own nothing |
 | tenant | Automatically when a rent request is approved or an admin links them to a unit (also by **Add a tenant**); removed when their last tenancy ends |
-| admin, super_admin | Only a super admin creates these (`POST /api/users/staff`) |
+| admin, accountant, super_admin | Only a super admin creates these (`POST /api/users/staff`). The **accountant** keeps the books (bills, payments, refunds, reconciliation) and can read every case, but cannot run deals, review properties or manage people; a super admin can do everything an accountant can |
 
 Roles and account status are read from the database on every request, so a role change or suspension applies immediately.
 
@@ -122,6 +122,61 @@ A **handover** (the owner gives a property to a registered, ID-verified person) 
 | POST | `/transfers/:id/cancel` | The person who started it, or staff |
 | POST | `/transfers/:id/complete` | Super admin: finish an approved transfer now |
 | GET | `/properties/:id/ownership-history` | Who owned it before (current owner and staff) |
+
+### Finance (accountant and super admin)
+The accountant keeps the books. A new rent request is also announced to the accountant, who then expects the advance and the service fee. Everything under `/finance` needs the `accountant` or `super_admin` role.
+
+- **Bills.** Every active tenancy gets one bill a month (`Invoice`, unique per tenancy and `period`), made ahead of time by a background job and on demand. Lines are rent (prorated for the first and last month), association dues, services, utilities, deposit, late fee and adjustments (a discount is a negative adjustment). A change is always a visible line; a bill with payments cannot be cancelled; a bill cannot go below what is paid. The tenant is told of new bills, payments and late fees.
+- **Payments and reconciliation.** Each payment (rent, advances, paid-out refunds) is `Unchecked`, `Confirmed` or `Disputed` against the bank, GCash or Maya statement. A disputed payment does not count as paid.
+- **Refund approval.** An admin asking for a refund creates a `Pending` refund (counted as leaving, so it cannot be asked for twice); the accountant approves it after paying out, or rejects it with a reason. The person who asked cannot approve it. With a limit set in Finance settings, large refunds need a super admin. An accountant or super admin recording a refund directly is approved at once.
+- **Finishing a deal** makes the first month's bill and pays it with what is left of the advance after the service fee.
+- **Late fees** are added once, by the accountant, to monthly bills past their grace days.
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/finance/overview`, `/finance/summary` | Billed, collected, owed, overdue; menu numbers |
+| GET/POST | `/finance/invoices` | List (`status=open|overdue|paid|void|all`, `period`, `q`); create a one-off bill |
+| POST | `/finance/invoices/generate` | `{ period: "2027-02" }`: monthly bills for everyone without one (idempotent) |
+| POST | `/finance/invoices/late-fees` | Add the late fee once to every bill past its grace days |
+| GET | `/finance/invoices/:id`, `/finance/tenancies?q=` | One bill; homes with a tenant |
+| POST | `/finance/invoices/:id/payments`, `/items`, `/void`, `/remind` | Record a payment; add a line; cancel with a reason; remind the tenant |
+| DELETE | `/finance/invoices/:id/items/:itemId` | Remove a line (not the rent line) |
+| GET | `/finance/reconciliation` | `state=unchecked|disputed|confirmed|all`, `source=all|rent|deal`, `from`, `to` |
+| POST | `/finance/reconciliation/:rent|deal/:id` | `{ result: Confirmed|Disputed|Unchecked, statementRef }` |
+| POST | `/finance/reconciliation/bulk` | Confirm many against one statement |
+| GET/POST | `/finance/approvals`, `/finance/approvals/:id` | Refunds to decide: `{ decision: approve|reject, note, method?, reference? }` |
+| GET/PUT | `/finance/settings` | Late fee percent, grace days, lead days, proration, dues, refund limit |
+| GET | `/finance/export` | CSV of payments (same filters as reconciliation) |
+| GET | `/bills`, `/bills/:id` | A tenant's own bills only |
+
+### Paying owners and tenant payments
+
+RentEasy collects the rent and pays owners. Only rent the accountant has matched to the bank, GCash or Maya statement is the owner's money.
+
+- Tenants: `GET /api/bills` and `GET /api/bills/:id` include `payInstructions`. `POST /api/bills/:id/paid` ("I paid": amount, method, reference) adds a payment in state `Claimed`. It does not count until the accountant matches it (then it is `Confirmed`), and a rejected one is `Disputed`.
+- Accountant: `GET /api/finance/payouts`, `POST /api/finance/payouts/generate {period}` (one draft per owner, from matched rent up to the end of that month, less RentEasy's fee), `POST /api/finance/payouts/:id/lines` (take off a cost such as a repair) and `DELETE .../lines/:lineId`, `POST /api/finance/payouts/:id/pay {method, reference}`, `DELETE /api/finance/payouts/:id` (drafts only).
+- The fee is set in Finance settings: `mgmtFeeMode` (`percent` or `fixed` per rented home per month) and `mgmtFeeValue`. Nothing is paid out until it is above 0. `payoutDay` (default 5) and `payoutSuperAdminLimit` are there too, and a background job prepares last month's drafts from the payout day.
+- A tenant payment can be paid out once only, and a paid-out payment cannot be un-matched.
+- Owners: `GET /api/owner/money` (on its way, being checked, paid so far, payouts) and `GET /api/owner/money/:id` (a paid statement).
+
+### Repairs through RentEasy
+
+RentEasy stays in the middle of a repair. The tenant reports (with photos); only the team moves it forward.
+
+- `POST /api/maintenance/:id/estimate` (team): price the job and say who pays. At or under `repairAutoLimit` (default PHP 2,000, in Finance settings) it goes ahead and the owner is told; above it the owner is asked.
+- `POST /api/maintenance/:id/decision` (owner of the home): `approve`, or `decline` with a reason.
+- `POST /api/maintenance/:id/cost` (team): record what it cost. Charged to the owner it becomes a "repair" line on their next payout (once only). Charged to the tenant (damage, with a reason) it makes a bill for the tenant. A cost above the limit needs the owner's agreement first, and cannot be more than 10% above it.
+- The tenant never sees an owner's repair prices. Contact details typed by tenants are hidden from the owner.
+
+### Moving out, renewing and the deposit
+
+- Tenant: `POST /api/tenancies/:id/notice {moveOutDate, reason}` (at least `noticeDays` ahead, default 30, in Finance settings). The move-out date becomes the end of the tenancy, so the last month is billed by the days lived. `DELETE .../notice` takes it back, and `POST .../renewal-request` asks to stay.
+- Team: `POST /api/tenancies/:id/extend {endDate|null}` renews (the lease end date follows), `POST /api/tenancies/:id/end` ends it on the day, and `GET /api/tenancies/summary` counts leaving, to-settle and renewal requests.
+- The deposit is billed as a bill line of kind `deposit`. What RentEasy holds is the deposit share of payments the accountant has matched to the statement. It is never part of owner payouts.
+- After the tenant has moved out: `POST /api/tenancies/:id/deposit-return {items:[{label,amount}], note}` records what is kept and returns the rest, due 14 days after the end date. It can be changed until paid. The accountant sees `GET /api/finance/deposits` and records the transfer with `POST /api/finance/deposits/:id/pay`. The refund limit for super admins applies. The tenant sees the breakdown, the owner does not.
+
+### Listing numbers (owners)
+Only counts are kept, never who looked: `UnitStatDaily` holds impressions (a home shown in a public list) and views (its page opened) per day. Enquiries are the rent requests for the home. A visitor refreshing within 5 minutes (lists) or 30 minutes (page) is not counted again, robots are skipped, and an owner's own visits are not counted. `GET /owner/stats?days=30` returns `total`, `byProperty` and `byUnit`, each with `recent` (the last `days` days) and `allTime`.
 
 ### Notifications and announcements
 `GET /notifications`, `GET /notifications/unread-count` (poll every 30 s), `PATCH /notifications/:id/read`, `POST /notifications/read-all`, `DELETE /notifications/:id`. Staff send `POST /announcements` to `all`, `owners` or `tenants`.

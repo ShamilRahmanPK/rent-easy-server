@@ -12,6 +12,7 @@ import announcementsRouter from "./modules/announcements/announcements.routes.js
 import auditRouter from "./modules/audit/audit.routes.js";
 import authRouter from "./modules/auth/auth.routes.js";
 import casesRouter from "./modules/cases/cases.routes.js";
+import { billsRouter, financeRouter } from "./modules/finance/finance.routes.js";
 import filesRouter from "./modules/files/files.routes.js";
 import leasesRouter from "./modules/leases/leases.routes.js";
 import maintenanceRouter from "./modules/maintenance/maintenance.routes.js";
@@ -87,6 +88,8 @@ app.use("/api/files", filesRouter);
 app.use("/api/notifications", notificationsRouter);
 app.use("/api/owner", ownerRouter);
 app.use("/api/cases", casesRouter);
+app.use("/api/finance", financeRouter);
+app.use("/api/bills", billsRouter);
 app.use("/api/maintenance", maintenanceRouter);
 app.use("/api/saved", savedRouter);
 app.use("/api/announcements", announcementsRouter);

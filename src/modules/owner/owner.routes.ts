@@ -5,6 +5,10 @@ import { formatPropertyCode, formatUnitCode } from "../../lib/formatCode.js";
 import { pageResult, pageWindow, paginationSchema } from "../../lib/pagination.js";
 import { prisma } from "../../lib/prisma.js";
 import { currentUser, requireAuth } from "../../middleware/auth.js";
+import { notFound } from "../../lib/errors.js";
+import { routeParam } from "../../lib/http.js";
+import { statsForOwner } from "../../services/listingStats.js";
+import { ownerMoney, payoutInclude, serializePayout } from "../../services/payouts.js";
 
 // Mounted at /api/owner. What an owner needs to know about their own properties.
 const ownerRouter = Router();
@@ -94,6 +98,25 @@ ownerRouter.get("/summary", async (request, response) => {
     activeTenancies: tenancies,
     byProperty,
   });
+});
+
+// How often the owner's homes are seen: shown in lists, opened, and asked about. Counts only.
+ownerRouter.get("/stats", async (request, response) => {
+  const user = currentUser(request);
+  const days = z.coerce.number().int().min(1).max(365).default(30).parse(request.query.days);
+  response.json(await statsForOwner(user.id, days));
+});
+
+// The owner's money: what is on its way, and a statement for every payout. An owner sees only their own.
+ownerRouter.get("/money", async (request, response) => {
+  response.json(await ownerMoney(currentUser(request).id));
+});
+
+ownerRouter.get("/money/:id", async (request, response) => {
+  const user = currentUser(request);
+  const payout = await prisma.payout.findFirst({ where: { id: routeParam(request, "id"), ownerId: user.id, status: "Paid" }, include: payoutInclude });
+  if (!payout) throw notFound("Statement not found");
+  response.json(serializePayout(payout, { forOwner: true }));
 });
 
 export default ownerRouter;

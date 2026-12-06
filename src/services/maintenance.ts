@@ -37,6 +37,7 @@ export function sidesOf(user: AuthUser, record: Pick<MaintenanceRecord, "reporte
   return sides;
 }
 
+// RentEasy stays in the middle: the team moves a repair forward. The owner is asked only to agree to a cost.
 const MANAGER_NEXT: Record<string, MaintenanceStatus[]> = {
   Open: ["Acknowledged", "InProgress", "Resolved"],
   Acknowledged: ["InProgress", "Resolved"],
@@ -46,7 +47,7 @@ const TENANT_NEXT: Record<string, MaintenanceStatus[]> = { Open: ["Cancelled"], 
 
 export function allowedNext(sides: Side[], status: MaintenanceStatus): MaintenanceStatus[] {
   const next = new Set<MaintenanceStatus>();
-  if (sides.includes("owner") || sides.includes("staff")) for (const item of MANAGER_NEXT[status] ?? []) next.add(item);
+  if (sides.includes("staff")) for (const item of MANAGER_NEXT[status] ?? []) next.add(item);
   if (sides.includes("tenant")) for (const item of TENANT_NEXT[status] ?? []) next.add(item);
   return [...next];
 }
@@ -54,7 +55,11 @@ export function allowedNext(sides: Side[], status: MaintenanceStatus): Maintenan
 export function actionsFor(user: AuthUser, record: MaintenanceRecord): string[] {
   const sides = sidesOf(user, record);
   const actions = allowedNext(sides, record.status).map((status) => `status:${status}`);
-  if (record.status !== "Closed" && record.status !== "Cancelled") actions.push("comment", "upload");
+  const sides2 = sidesOf(user, record);
+  const finished = record.status === "Closed" || record.status === "Cancelled";
+  if (!finished) actions.push("comment", "upload");
+  if (sides2.includes("staff") && !finished) actions.push("estimate", "cost");
+  if (sides2.includes("owner") && record.approval === "Asked" && !finished) actions.push("decide");
   return actions;
 }
 
@@ -79,6 +84,8 @@ export function serializeMaintenance(record: MaintenanceRecord, user: AuthUser, 
     photoCount: record.files.length,
     commentCount: record.comments.length,
     actions: actionsFor(user, record),
+    sides: sidesOf(user, record),
+    repair: serializeRepair(record, user),
     ...(options.detail
       ? {
           files: record.files.map((file: FileAsset) => serializeFile(file)),
@@ -92,6 +99,23 @@ export function serializeMaintenance(record: MaintenanceRecord, user: AuthUser, 
           })),
         }
       : {}),
+  };
+}
+
+// The money side of a repair. A tenant sees a cost only when it is billed to them; the owner and the team see all of it.
+function serializeRepair(record: MaintenanceRecord, user: AuthUser) {
+  const sides = sidesOf(user, record);
+  const tenantOnly = !sides.includes("owner") && !sides.includes("staff");
+  const mine = record.payer === "tenant";
+  return {
+    approval: tenantOnly ? null : record.approval,
+    estimate: tenantOnly ? null : record.estimate === null ? null : Number(record.estimate),
+    vendor: tenantOnly ? null : record.vendor,
+    approvalNote: tenantOnly ? null : record.approvalNote,
+    cost: tenantOnly && !mine ? null : record.cost === null ? null : Number(record.cost),
+    payer: tenantOnly && !mine ? null : record.payer,
+    costNote: tenantOnly && !mine ? null : record.costNote,
+    billId: mine ? record.chargeInvoiceId : null,
   };
 }
 

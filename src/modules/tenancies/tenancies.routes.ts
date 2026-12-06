@@ -11,8 +11,9 @@ import { isoDateField, toDateOnly } from "../../lib/validation.js";
 import { currentUser, isStaff, requireAuth, requireStaff, requireVerifiedEmail } from "../../middleware/auth.js";
 import { assertIdentityComplete } from "../../services/accounts.js";
 import { notifyAdmins, notifyUser } from "../../services/notifications.js";
-import { addMessage, caseInclude, closeCase, releaseHold } from "../../services/cases.js";
+import { addMessage, caseInclude, closeCase, releaseHold, tellFinance } from "../../services/cases.js";
 import { createTenancy, endTenancy } from "../../services/tenancy.js";
+import { askRenewal, depositHeld, depositReturnInclude, extendTenancy, giveNotice, proposeReturn, serializeReturn, withdrawNotice } from "../../services/moveOut.js";
 
 // Mounted at /api. Authentication is added per route.
 const tenanciesRouter = Router();
@@ -49,6 +50,7 @@ const requestListSchema = paginationSchema.extend({ status: z.enum(["Pending", "
 const tenancyInclude = {
   unit: { include: { property: true } },
   tenant: { select: { id: true, userNumber: true, fullName: true, email: true } },
+  depositReturn: { include: { items: { orderBy: { id: "asc" } }, paidBy: { select: { fullName: true } }, tenancy: { include: { unit: { include: { property: { select: { name: true } } } }, tenant: { select: { id: true, fullName: true } } } } } },
 } satisfies Prisma.TenancyInclude;
 
 type TenancyRecord = Prisma.TenancyGetPayload<{ include: typeof tenancyInclude }>;
@@ -60,6 +62,11 @@ function serializeTenancy(tenancy: TenancyRecord, viewer: { id: string; staff: b
     status: tenancy.status,
     startDate: tenancy.startDate.toISOString().slice(0, 10),
     endDate: tenancy.endDate ? tenancy.endDate.toISOString().slice(0, 10) : null,
+    noticeGivenAt: tenancy.noticeGivenAt,
+    noticeReason: viewerIsPropertyOwner && !viewer.staff ? null : tenancy.noticeReason,
+    renewalAskedAt: tenancy.renewalAskedAt,
+    // The deposit settlement belongs to the tenant and the team. An owner does not see it.
+    depositReturn: tenancy.depositReturn && (viewer.staff || tenancy.tenantId === viewer.id) ? serializeReturn(tenancy.depositReturn) : null,
     unit: { id: tenancy.unit.id, code: formatUnitCode(tenancy.unit.unitSerial), unitNumber: tenancy.unit.unitNumber },
     property: { id: tenancy.unit.property.id, code: formatPropertyCode(tenancy.unit.property.propertyNumber), name: tenancy.unit.property.name },
     // Staff see the tenant's contact details; an owner sees name and ID; the tenant already knows who they are.
@@ -111,6 +118,71 @@ tenanciesRouter.post("/tenancies/:id/end", requireAuth, requireStaff, async (req
   await writeAudit({ request, actorId: user.id, action: "tenancy.end", entity: "Tenancy", entityId: tenancyId });
   const full = await prisma.tenancy.findUniqueOrThrow({ where: { id: tenancyId }, include: tenancyInclude });
   response.json(serializeTenancy(full, { id: user.id, staff: true }));
+});
+
+// ───────────── Moving out and renewing ─────────────
+
+const noticeSchema = z.object({ moveOutDate: isoDateField, reason: z.string().trim().max(300).optional() });
+
+// What the team needs to look at: tenants leaving soon, and ended tenancies whose deposit is not settled.
+tenanciesRouter.get("/tenancies/summary", requireAuth, requireStaff, async (_request, response) => {
+  const soon = new Date(today().getTime() + 45 * 86_400_000);
+  const [leaving, ended, renewals] = await Promise.all([
+    prisma.tenancy.count({ where: { status: "Active", noticeGivenAt: { not: null }, endDate: { lte: soon } } }),
+    prisma.tenancy.findMany({ where: { status: "Ended", depositReturn: { is: null } }, select: { id: true }, take: 200 }),
+    prisma.tenancy.count({ where: { status: "Active", renewalAskedAt: { not: null } } }),
+  ]);
+  let toSettle = 0;
+  for (const row of ended) if ((await depositHeld(row.id)) > 0) toSettle += 1;
+  response.json({ leaving, toSettle, renewals });
+});
+
+tenanciesRouter.post("/tenancies/:id/notice", requireAuth, async (request, response) => {
+  const user = currentUser(request);
+  const input = noticeSchema.parse(request.body);
+  await giveNotice(routeParam(request, "id"), user.id, toDateOnly(input.moveOutDate), input.reason);
+  await writeAudit({ request, actorId: user.id, action: "tenancy.notice", entity: "Tenancy", entityId: routeParam(request, "id"), after: input });
+  const full = await prisma.tenancy.findUniqueOrThrow({ where: { id: routeParam(request, "id") }, include: tenancyInclude });
+  response.json(serializeTenancy(full, { id: user.id, staff: false }));
+});
+
+tenanciesRouter.delete("/tenancies/:id/notice", requireAuth, async (request, response) => {
+  const user = currentUser(request);
+  await withdrawNotice(routeParam(request, "id"), user.id);
+  await writeAudit({ request, actorId: user.id, action: "tenancy.notice_withdrawn", entity: "Tenancy", entityId: routeParam(request, "id") });
+  const full = await prisma.tenancy.findUniqueOrThrow({ where: { id: routeParam(request, "id") }, include: tenancyInclude });
+  response.json(serializeTenancy(full, { id: user.id, staff: false }));
+});
+
+tenanciesRouter.post("/tenancies/:id/renewal-request", requireAuth, async (request, response) => {
+  const user = currentUser(request);
+  await askRenewal(routeParam(request, "id"), user.id);
+  await writeAudit({ request, actorId: user.id, action: "tenancy.renewal_asked", entity: "Tenancy", entityId: routeParam(request, "id") });
+  const full = await prisma.tenancy.findUniqueOrThrow({ where: { id: routeParam(request, "id") }, include: tenancyInclude });
+  response.json(serializeTenancy(full, { id: user.id, staff: false }));
+});
+
+tenanciesRouter.post("/tenancies/:id/extend", requireAuth, requireStaff, async (request, response) => {
+  const user = currentUser(request);
+  const { endDate } = z.object({ endDate: isoDateField.nullable() }).parse(request.body);
+  await extendTenancy(routeParam(request, "id"), endDate ? toDateOnly(endDate) : null);
+  await writeAudit({ request, actorId: user.id, action: "tenancy.extend", entity: "Tenancy", entityId: routeParam(request, "id"), after: { endDate } });
+  const full = await prisma.tenancy.findUniqueOrThrow({ where: { id: routeParam(request, "id") }, include: tenancyInclude });
+  response.json(serializeTenancy(full, { id: user.id, staff: true }));
+});
+
+// The team settles the deposit: what is kept and why, and the rest goes back.
+tenanciesRouter.post("/tenancies/:id/deposit-return", requireAuth, requireStaff, async (request, response) => {
+  const user = currentUser(request);
+  const input = z.object({ items: z.array(z.object({ label: z.string().trim().min(3, "Say what the money is kept for").max(160), amount: z.coerce.number().positive().max(9_999_999) })).max(20), note: z.string().trim().max(300).optional() }).parse(request.body);
+  await proposeReturn(routeParam(request, "id"), input.items, input.note, user.id);
+  await writeAudit({ request, actorId: user.id, action: "tenancy.deposit_return", entity: "Tenancy", entityId: routeParam(request, "id"), after: input });
+  const full = await prisma.tenancy.findUniqueOrThrow({ where: { id: routeParam(request, "id") }, include: tenancyInclude });
+  response.status(201).json(serializeTenancy(full, { id: user.id, staff: true }));
+});
+
+tenanciesRouter.get("/tenancies/:id/deposit", requireAuth, requireStaff, async (request, response) => {
+  response.json({ held: await depositHeld(routeParam(request, "id")) });
 });
 
 // ───────────── Rent requests ─────────────
@@ -180,6 +252,8 @@ tenanciesRouter.post("/units/:unitId/rent-requests", requireAuth, requireVerifie
     link: `/cases/${created.id}`,
     email: { template: "rent_request_received", variables: { requesterName: user.fullName, unitName: unit.unitNumber, propertyName: unit.property.name } },
   });
+  // The accountant hears about every request too, so they can expect the advance and the service fee.
+  await tellFinance(created, "New rent request", `${user.fullName} asked to rent ${unit.unitNumber} at ${unit.property.name}.`);
   // The owner is not told yet: RentEasy talks to the renter first and asks the owner when everything is clear.
   response.status(201).json(serializeRentRequest(created, false));
 });

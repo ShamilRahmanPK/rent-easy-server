@@ -14,6 +14,7 @@ import { AMENITIES } from "../../lib/validation.js";
 import { buildListingWhere, listingQuerySchema, publiclyVisible } from "../../services/listingSearch.js";
 import { publicLimiter } from "../../middleware/rateLimit.js";
 import { getDealSettings } from "../../services/deals.js";
+import { countImpressions, countView } from "../../services/listingStats.js";
 import { getCurrency } from "../../services/settings.js";
 
 const publicRouter = Router();
@@ -102,6 +103,7 @@ publicRouter.get("/listings", async (request, response) => {
     };
   });
 
+  countImpressions(request, units.map((unit) => ({ id: unit.id, ownerId: unit.property.ownerId })));
   response.json({ currency, ...pageResult(items, total, query.page, query.pageSize) });
 });
 
@@ -113,6 +115,7 @@ publicRouter.get("/listings/:unitId", async (request, response) => {
   if (!unit) throw notFound("Listing not found");
 
   const { property } = unit;
+  countView(request, { id: unit.id, ownerId: unit.property.ownerId });
   const unitView = serializeUnit(unit);
   // Lets the page say "this is your own listing" instead of offering a request that would be refused.
   const sessionToken = typeof request.cookies?.token === "string" ? readSessionToken(request.cookies.token) : null;

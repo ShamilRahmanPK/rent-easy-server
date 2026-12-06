@@ -1,5 +1,7 @@
 import { prisma } from "../lib/prisma.js";
 import { processMailQueue } from "../services/mailer.js";
+import { generateDueInvoices } from "../services/billing.js";
+import { prepareMonthlyDrafts } from "../services/payouts.js";
 import { expireReservations, nudgeStaleCases } from "../services/cases.js";
 import { closeStaleResolved } from "../services/maintenance.js";
 import { alertIntervalMs, runSavedSearchAlerts } from "../services/savedAlerts.js";
@@ -37,6 +39,11 @@ export function startJobs(): () => void {
     // Homes held for a renter are released when the hold runs out, and cases nobody touched are brought back to the team.
     setInterval(safely("case holds", () => expireReservations()), 5 * 60 * 1000),
     setInterval(safely("case reminders", () => nudgeStaleCases()), 60 * 60 * 1000),
+    // Rent bills are made ahead of each month.
+    setInterval(safely("rent bills", () => generateDueInvoices()), 6 * 60 * 60 * 1000),
+    setTimeout(safely("rent bills", () => generateDueInvoices()), 90_000),
+    setInterval(safely("owner payouts", () => prepareMonthlyDrafts()), 6 * 60 * 60 * 1000),
+    setTimeout(safely("owner payouts", () => prepareMonthlyDrafts()), 120_000),
     // Fixed problems the tenant never confirmed close after a week.
     setInterval(safely("maintenance", () => closeStaleResolved()), 60 * 60 * 1000),
     setInterval(safely("cleanup", cleanup), 6 * 60 * 60 * 1000),

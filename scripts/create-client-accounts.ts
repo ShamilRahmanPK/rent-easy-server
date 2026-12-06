@@ -5,7 +5,7 @@ import sharp from "sharp";
 import { PrismaClient, type Role } from "@prisma/client";
 
 // Creates one ready-to-use account for each kind of person, so a client can try the live site:
-//   renter, owner, tenant, admin and super admin.
+//   renter, owner, tenant, admin, accountant and super admin.
 // The owner gets a small listed property, the tenant rents one of its units, and the renter has one request waiting.
 // The renter also has a saved home and search, a request being handled by the team (the owner has an offer to answer),
 // the tenant has a problem report being handled and a lease to sign,
@@ -17,7 +17,7 @@ import { PrismaClient, type Role } from "@prisma/client";
 // Passwords are random and are printed once at the end. They are not saved anywhere. An account that already exists
 // is left as it is (its password is not changed) unless you add "-- --reset-passwords".
 // To give every account the SAME password instead, set CLIENT_PASSWORD (8 to 72 characters) when you run it. It then applies to
-// all five accounts, new or existing, and is not printed or saved. Choose it carefully: the admin accounts are on the live site.
+// all six accounts, new or existing, and is not printed or saved. Choose it carefully: the admin accounts are on the live site.
 // Photos and ID copies are stored on the website's disk, so they are uploaded through the running website (DEMO_SITE_URL).
 
 const prisma = new PrismaClient();
@@ -27,12 +27,13 @@ const SHARED = process.env.CLIENT_PASSWORD ?? null;
 const DAY = 24 * 60 * 60 * 1000;
 const dateOnly = (date: Date) => new Date(date.toISOString().slice(0, 10) + "T00:00:00.000Z");
 
-type Kind = "renter" | "owner" | "tenant" | "admin" | "super_admin";
+type Kind = "renter" | "owner" | "tenant" | "admin" | "accountant" | "super_admin";
 const PEOPLE: Array<{ kind: Kind; name: string; label: string; phone: string; needsId: boolean }> = [
   { kind: "renter", name: "Guest Renter", label: "Renter", phone: "+63 917 000 0001", needsId: true },
   { kind: "owner", name: "Guest Owner", label: "Owner", phone: "+63 917 000 0002", needsId: true },
   { kind: "tenant", name: "Guest Tenant", label: "Tenant", phone: "+63 917 000 0003", needsId: true },
   { kind: "admin", name: "Guest Admin", label: "Admin", phone: "+63 917 000 0004", needsId: false },
+  { kind: "accountant", name: "Guest Accountant", label: "Accountant", phone: "+63 917 000 0006", needsId: false },
   { kind: "super_admin", name: "Guest Super Admin", label: "Super admin", phone: "+63 917 000 0005", needsId: false },
 ];
 const emailFor = (kind: Kind) => `${kind.replace("_", "")}@${DOMAIN}`;
@@ -78,14 +79,14 @@ async function main() {
   const realAdmin = await prisma.user.findUnique({ where: { email: adminEmail } });
   if (!realAdmin) throw new Error(`No account for ${adminEmail}. Run "npm run seed" first.`);
 
-  // ── The five accounts
+  // ── The six accounts
   const accounts = new Map<Kind, { id: string; email: string; password: string | null }>();
   for (const person of PEOPLE) {
     const email = emailFor(person.kind);
     const existing = await prisma.user.findUnique({ where: { email } });
     const password = SHARED ?? (!existing || RESET ? makePassword() : null);
     const passwordHash = password ? await bcrypt.hash(password, 12) : undefined;
-    const staffRole = person.kind === "admin" || person.kind === "super_admin" ? person.kind : null;
+    const staffRole = person.kind === "admin" || person.kind === "accountant" || person.kind === "super_admin" ? person.kind : null;
     const roles: Role[] = ["user", ...(staffRole ? [staffRole] : [])];
 
     const user = existing
@@ -185,7 +186,7 @@ async function main() {
     });
     await prisma.maintenanceComment.createMany({
       data: [
-        { requestId: report.id, authorId: ownerId, statusChange: "Acknowledged", message: "Thank you for telling us. An electrician will visit on Friday afternoon." },
+        { requestId: report.id, authorId: accounts.get("admin")!.id, statusChange: "Acknowledged", message: "RentEasy has your report. An electrician will visit on Friday afternoon." },
         { requestId: report.id, authorId: tenantId, message: "Thank you. I will be home after 3 pm." },
       ],
     });
@@ -199,6 +200,36 @@ async function main() {
         petsAllowed: false, smokingAllowed: false, houseRules: "Quiet hours after 10 pm.", createdById: ownerId,
       },
     });
+  }
+
+  // ── Money for the accountant: the advance on the demo case, and the tenant's rent bills (one paid and matched, one part paid, one extra charge)
+  const accountantId = accounts.get("accountant")!.id;
+  const demoMoneyCase = await prisma.rentRequest.findFirst({ where: { unitId: asked.id, userId: renterId, status: "Pending" } });
+  if (demoMoneyCase && (await prisma.casePayment.count({ where: { caseId: demoMoneyCase.id } })) === 0) {
+    const until = new Date(Date.now() + 3 * DAY);
+    await prisma.$transaction([
+      prisma.casePayment.create({ data: { caseId: demoMoneyCase.id, kind: "advance", amount: 32000, method: "bank", reference: "BDO-DEMO-2201", note: "Advance to hold unit 201", receivedAt: dateOnly(new Date()), recordedById: accounts.get("admin")!.id } }),
+      prisma.rentRequest.update({ where: { id: demoMoneyCase.id }, data: { reservedUntil: until } }),
+      prisma.unit.update({ where: { id: asked.id }, data: { status: "Reserved" } }),
+    ]);
+  }
+  if ((await prisma.invoice.count({ where: { tenancyId: tenancy.id } })) === 0) {
+    const today = dateOnly(new Date());
+    const monthKey = (offset: number) => { const d = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth() + offset, 1)); return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`; };
+    const firstOf = (offset: number) => new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth() + offset, 1));
+    const bill = (period: string | null, title: string, dueDate: Date, items: Array<{ kind: "rent" | "service"; label: string; amount: number }>, payments: Array<{ amount: number; method: "gcash" | "bank" | "cash"; reference: string | null; confirmed: boolean }>) =>
+      prisma.invoice.create({
+        data: {
+          tenancyId: tenancy.id, tenantId, period, title, issueDate: new Date(dueDate.getTime() - 10 * DAY), dueDate, createdById: accountantId,
+          total: items.reduce((sum, item) => sum + item.amount, 0), paidTotal: payments.reduce((sum, item) => sum + item.amount, 0),
+          status: payments.reduce((sum, item) => sum + item.amount, 0) >= items.reduce((sum, item) => sum + item.amount, 0) ? "Paid" : payments.length > 0 ? "PartiallyPaid" : "Open",
+          items: { create: items },
+          payments: { create: payments.map((payment) => ({ amount: payment.amount, method: payment.method, reference: payment.reference, receivedAt: dateOnly(new Date(Math.min(Date.now(), dueDate.getTime() + 2 * DAY))), recordedById: accountantId, ...(payment.confirmed ? { check: "Confirmed" as const, checkedById: accountantId, checkedAt: new Date(), statementRef: "Statement (sample)" } : {}) })) },
+        },
+      });
+    await bill(monthKey(-1), "Rent for last month", firstOf(-1), [{ kind: "rent", label: "Monthly rent", amount: 15000 }], [{ amount: 15000, method: "gcash", reference: "GC-DEMO-0981", confirmed: true }]);
+    await bill(monthKey(0), "Rent for this month", firstOf(0), [{ kind: "rent", label: "Monthly rent", amount: 15000 }], [{ amount: 8000, method: "gcash", reference: "GC-DEMO-1042", confirmed: false }]);
+    await bill(null, "Replacement of the room key", new Date(today.getTime() + 7 * DAY), [{ kind: "service", label: "Key replacement", amount: 500 }], []);
   }
 
   // ── Files that live on the website's disk, uploaded through the website

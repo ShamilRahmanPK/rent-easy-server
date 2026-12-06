@@ -4,7 +4,7 @@ import { formatUserCode } from "./formatCode.js";
 export const userInclude = { roles: { select: { role: true } } } satisfies Prisma.UserInclude;
 export type UserWithRoles = Prisma.UserGetPayload<{ include: typeof userInclude }>;
 
-const ROLE_ORDER: Role[] = ["super_admin", "admin", "owner", "tenant", "user"];
+const ROLE_ORDER: Role[] = ["super_admin", "admin", "accountant", "owner", "tenant", "user"];
 
 export const sortRoles = (roles: Role[]) => [...roles].sort((a, b) => ROLE_ORDER.indexOf(a) - ROLE_ORDER.indexOf(b));
 

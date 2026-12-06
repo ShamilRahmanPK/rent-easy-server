@@ -7,7 +7,7 @@ import { badRequest, conflict, forbidden, notFound, unprocessable } from "../../
 import { pageResult, pageWindow, paginationSchema } from "../../lib/pagination.js";
 import { prisma } from "../../lib/prisma.js";
 import { isoDateField, toDateOnly } from "../../lib/validation.js";
-import { currentUser, isStaff, requireAuth, requireSuperAdmin, type AuthUser } from "../../middleware/auth.js";
+import { currentUser, isAccountant, isStaff, isSuperAdmin, requireAuth, requireSuperAdmin, type AuthUser } from "../../middleware/auth.js";
 import { uploadLimiter } from "../../middleware/rateLimit.js";
 import { documentUpload } from "../../middleware/upload.js";
 import {
@@ -24,12 +24,14 @@ import {
   money,
   serializeCase,
   serializeCaseItem,
+  tellFinance,
   tellOwner,
   tellRenter,
   tellTeam,
   viewOf,
   waitingOn,
 } from "../../services/cases.js";
+import { getFinanceSettings } from "../../services/billing.js";
 import { getDealSettings } from "../../services/deals.js";
 import { removeStoredFiles, storePrivateFile } from "../../services/files.js";
 import { notifyUser } from "../../services/notifications.js";
@@ -76,7 +78,7 @@ async function visibleWhere(user: AuthUser, role?: "renter" | "owner"): Promise<
   const owned: Prisma.RentRequestWhereInput = { offeredAt: { not: null }, unit: { property: { ownerId: user.id } } };
   if (role === "renter") return mine;
   if (role === "owner") return owned;
-  return isStaff(user) ? {} : { OR: [mine, owned] };
+  return isStaff(user) || isAccountant(user) ? {} : { OR: [mine, owned] };
 }
 
 // ───────────── Lists and numbers ─────────────
@@ -112,6 +114,10 @@ casesRouter.get("/", async (request, response) => {
 casesRouter.get("/summary", async (request, response) => {
   const user = currentUser(request);
   const open = await prisma.rentRequest.findMany({ where: { AND: [await visibleWhere(user), { status: "Pending" }] }, include: caseInclude, take: 500 });
+  if (isAccountant(user) && !isStaff(user)) {
+    response.json({ open: open.length, reserved: open.filter((row) => row.reservedUntil).length });
+    return;
+  }
   if (isStaff(user)) {
     const waitingForTeam = open.filter((row) => waitingOn(row) === "team");
     response.json({
@@ -133,7 +139,7 @@ casesRouter.get("/summary", async (request, response) => {
 // What RentEasy has earned: the service fees kept, and the advances still held. Only a super admin sees it.
 casesRouter.get("/earnings", requireSuperAdmin, async (_request, response) => {
   const [payments, completed] = await Promise.all([
-    prisma.casePayment.findMany({ select: { kind: true, amount: true, receivedAt: true, caseId: true } }),
+    prisma.casePayment.findMany({ where: { approval: { not: "Rejected" } }, select: { kind: true, amount: true, receivedAt: true, caseId: true, approval: true } }),
     prisma.rentRequest.findMany({
       where: { stage: "Completed" },
       orderBy: { completedAt: "desc" },
@@ -141,7 +147,8 @@ casesRouter.get("/earnings", requireSuperAdmin, async (_request, response) => {
       select: { id: true, completedAt: true, user: { select: { fullName: true } }, unit: { select: { unitNumber: true, property: { select: { name: true } } } }, payments: { where: { kind: "service_fee" }, select: { amount: true } } },
     }),
   ]);
-  const sum = (kind: string) => payments.filter((p) => p.kind === kind).reduce((total, p) => total + Number(p.amount), 0);
+  const sum = (kind: string) => payments.filter((p) => p.kind === kind && (kind !== "refund" || p.approval === "Approved")).reduce((total, p) => total + Number(p.amount), 0);
+  const pendingRefunds = payments.filter((p) => p.kind === "refund" && p.approval === "Pending").reduce((total, p) => total + Number(p.amount), 0);
   const months = new Map<string, { month: string; fees: number; advances: number; refunds: number; deals: number }>();
   const slot = (date: Date) => {
     const key = date.toISOString().slice(0, 7);
@@ -152,7 +159,7 @@ casesRouter.get("/earnings", requireSuperAdmin, async (_request, response) => {
     const row = slot(p.receivedAt), amount = Number(p.amount);
     if (p.kind === "service_fee") row.fees += amount;
     else if (p.kind === "advance") row.advances += amount;
-    else if (p.kind === "refund") row.refunds += amount;
+    else if (p.kind === "refund" && p.approval === "Approved") row.refunds += amount;
   }
   const completedCount = await prisma.rentRequest.count({ where: { stage: "Completed" } });
   const completedRows = await prisma.rentRequest.findMany({ where: { stage: "Completed", completedAt: { not: null } }, select: { completedAt: true } });
@@ -160,7 +167,7 @@ casesRouter.get("/earnings", requireSuperAdmin, async (_request, response) => {
   const round = (n: number) => Math.round(n * 100) / 100;
   const advances = sum("advance"), refunds = sum("refund"), fees = sum("service_fee"), applied = sum("applied_to_rent");
   response.json({
-    totals: { serviceFees: round(fees), advancesReceived: round(advances), refunded: round(refunds), heldNow: round(advances - refunds - fees - applied), dealsCompleted: completedCount },
+    totals: { serviceFees: round(fees), advancesReceived: round(advances), refunded: round(refunds), heldNow: round(advances - refunds - pendingRefunds - fees - applied), dealsCompleted: completedCount },
     byMonth: [...months.values()].sort((a, b) => b.month.localeCompare(a.month)).slice(0, 12).map((row) => ({ ...row, fees: round(row.fees), advances: round(row.advances), refunds: round(row.refunds) })),
     recentDeals: completed.map((row) => ({ id: row.id, completedAt: row.completedAt, renter: row.user.fullName, home: `${row.unit.property.name}, ${row.unit.unitNumber}`, fee: round(row.payments.reduce((total, p) => total + Number(p.amount), 0)) })),
   });
@@ -183,18 +190,19 @@ casesRouter.post("/:id/messages", uploadLimiter, documentUpload(MAX_MESSAGE_FILE
   if (!body && files.length === 0) throw unprocessable("Write a message or attach a file");
 
   // Each person writes only in their own conversation.
-  const thread = view === "renter" ? "renter" : view === "owner" ? "owner" : input.thread;
+  const thread = view === "renter" ? "renter" : view === "owner" ? "owner" : view === "finance" ? "internal" : input.thread;
   if (!thread) throw unprocessable("Choose which conversation this message is for");
   if (view === "renter" && input.thread && input.thread !== "renter") throw forbidden("You can only write in your own conversation");
   if (view === "owner" && input.thread && input.thread !== "owner") throw forbidden("You can only write in your own conversation");
-  if (view !== "staff") assertOpen(record);
-  if (view === "staff") assertStaffNotInvolved(user, record);
+  if (view === "finance" && input.thread && input.thread !== "internal") throw forbidden("The accountant writes in the team notes only");
+  if (view === "renter" || view === "owner") assertOpen(record);
+  if (view === "staff" || view === "finance") assertStaffNotInvolved(user, record);
   if (thread === "owner" && !record.offeredAt) throw conflict("The owner has not been asked yet");
 
   const stored: string[] = [];
   let message;
   try {
-    message = await addMessage({ caseId: record.id, thread, author: user, kind: view === "staff" ? "team" : view, body: body || "(sent a file)" });
+    message = await addMessage({ caseId: record.id, thread, author: user, kind: view === "staff" || view === "finance" ? "team" : view, body: body || "(sent a file)" });
     for (const file of files) {
       const saved = await storePrivateFile(file, `cases/${record.id}`);
       stored.push(saved.storagePath);
@@ -259,6 +267,7 @@ casesRouter.post("/:id/confirm", async (request, response) => {
   await writeAudit({ request, actorId: user.id, action: "case.confirm", entity: "RentRequest", entityId: record.id });
   await addMessage({ caseId: record.id, thread: "renter", author: null, kind: "system", body: "Thank you. You confirmed that you want this home. The RentEasy team will now speak to the owner and keep you updated here." });
   await tellTeam(record, "A renter confirmed", `${record.user.fullName} wants ${record.unit.property.name}, ${record.unit.unitNumber}. You can ask the owner now, or take an advance to hold the home.`);
+  await tellFinance(record, "A renter is ready to pay", `${record.user.fullName} confirmed ${record.unit.property.name}, ${record.unit.unitNumber}. An advance may come in soon.`);
   response.json(await serializeCase(await loadCaseFor(user, record.id), user));
 });
 
@@ -281,7 +290,7 @@ async function storeReceipt(paymentId: string, file: Express.Multer.File | undef
 casesRouter.post("/:id/advance", uploadLimiter, documentUpload(1, 10).single("receipt"), async (request, response) => {
   const user = currentUser(request);
   const record = await loadCaseFor(user, routeParam(request, "id"));
-  if (viewOf(user, record) !== "staff") throw forbidden("Only the team can record a payment");
+  if (!["staff", "finance"].includes(viewOf(user, record) ?? "")) throw forbidden("Only the team can record a payment");
   assertStaffNotInvolved(user, record);
   assertOpen(record);
   assertStage(record, ["RenterConfirmed", "OfferedToOwner", "OwnerAccepted"], "The renter has to confirm that they want the home before an advance is taken");
@@ -295,6 +304,7 @@ casesRouter.post("/:id/advance", uploadLimiter, documentUpload(1, 10).single("re
   await writeAudit({ request, actorId: user.id, action: "case.advance", entity: "RentRequest", entityId: record.id, after: { amount: input.amount, method: input.method } });
 
   const day = until.toISOString().slice(0, 10);
+  await tellFinance(record, "An advance to check", `${peso(input.amount)} from ${record.user.fullName} for ${record.unit.property.name}, ${record.unit.unitNumber}${input.reference ? ` (reference ${input.reference})` : ""}. Please match it to the statement.`, user.id);
   await addMessage({ caseId: record.id, thread: "renter", author: null, kind: "system", body: `We received your advance of ${peso(input.amount)}${input.reference ? ` (reference ${input.reference})` : ""}. This home is reserved for you until ${day}.` });
   const after = await loadCaseFor(user, record.id);
   await tellRenter(after, "We received your advance", `${peso(input.amount)} received. ${record.unit.property.name}, ${record.unit.unitNumber} is reserved for you until ${day}.`);
@@ -326,19 +336,36 @@ casesRouter.post("/:id/extend-hold", async (request, response) => {
 casesRouter.post("/:id/refund", uploadLimiter, documentUpload(1, 10).single("receipt"), async (request, response) => {
   const user = currentUser(request);
   const record = await loadCaseFor(user, routeParam(request, "id"));
-  if (viewOf(user, record) !== "staff") throw forbidden("Only the team can record a refund");
+  const view = viewOf(user, record);
+  if (view !== "staff" && view !== "finance") throw forbidden("Only the team can record a refund");
   assertStaffNotInvolved(user, record);
   const input = paymentSchema.parse(request.body ?? {});
   const held = money(record).held;
   if (held <= 0) throw conflict("There is no advance held to refund");
   if (input.amount > held) throw unprocessable(`Only ${peso(held)} is held, so a larger refund is not possible`);
 
-  const payment = await prisma.casePayment.create({ data: { caseId: record.id, kind: "refund", amount: input.amount, method: input.method, reference: input.reference ?? null, note: input.note ?? null, receivedAt: input.receivedAt ? toDateOnly(input.receivedAt) : new Date(), recordedById: user.id } });
+  // An admin asks for the refund and the accountant approves it, so one person cannot pay money out alone.
+  // The accountant (or a super admin) paying it out records it as approved straight away, unless a limit says a super admin must.
+  const settings = await getFinanceSettings();
+  const overLimit = settings.refundSuperAdminLimit > 0 && input.amount >= settings.refundSuperAdminLimit && !isSuperAdmin(user);
+  const approved = (isAccountant(user) || isSuperAdmin(user)) && !overLimit;
+  const payment = await prisma.casePayment.create({
+    data: {
+      caseId: record.id, kind: "refund", amount: input.amount, method: input.method, reference: input.reference ?? null, note: input.note ?? null,
+      receivedAt: input.receivedAt ? toDateOnly(input.receivedAt) : new Date(), recordedById: user.id,
+      ...(approved ? { approval: "Approved" as const, approvedById: user.id, approvedAt: new Date() } : { approval: "Pending" as const }),
+    },
+  });
   await storeReceipt(payment.id, request.file);
   await prisma.rentRequest.update({ where: { id: record.id }, data: { lastActivityAt: new Date() } });
-  await writeAudit({ request, actorId: user.id, action: "case.refund", entity: "RentRequest", entityId: record.id, after: { amount: input.amount } });
-  await addMessage({ caseId: record.id, thread: "renter", author: null, kind: "system", body: `We refunded ${peso(input.amount)} to you${input.reference ? ` (reference ${input.reference})` : ""}.` });
-  await tellRenter(record, "Your advance was refunded", `${peso(input.amount)} was sent back to you for ${record.unit.property.name}, ${record.unit.unitNumber}.`);
+  await writeAudit({ request, actorId: user.id, action: approved ? "case.refund" : "case.refund_request", entity: "RentRequest", entityId: record.id, after: { amount: input.amount } });
+  if (approved) {
+    await addMessage({ caseId: record.id, thread: "renter", author: null, kind: "system", body: `We refunded ${peso(input.amount)} to you${input.reference ? ` (reference ${input.reference})` : ""}.` });
+    await tellRenter(record, "Your advance was refunded", `${peso(input.amount)} was sent back to you for ${record.unit.property.name}, ${record.unit.unitNumber}.`);
+  } else {
+    await addMessage({ caseId: record.id, thread: "internal", author: null, kind: "system", body: `${user.fullName} asked for a refund of ${peso(input.amount)}. It waits for the accountant to approve.` });
+    await tellFinance(record, "A refund to approve", `${user.fullName} asked to refund ${peso(input.amount)} to ${record.user.fullName} (${record.unit.property.name}, ${record.unit.unitNumber}).`, user.id);
+  }
   response.status(201).json(await serializeCase(await loadCaseFor(user, record.id), user));
 });
 
