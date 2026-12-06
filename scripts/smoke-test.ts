@@ -903,6 +903,15 @@ async function dealChecks(admin: Client, staff: Client, accountant: Client) {
   check("moving out: the team can change it until it is paid", changed.body?.depositReturn?.refund === 37000 && changed.body.depositReturn.id === ret.id);
   check("deposit return: the accountant sees it, others cannot pay it (403)", (await accountant.get("/api/finance/deposits")).body.items.some((row: any) => row.id === ret.id) && (await staff.post(`/api/finance/deposits/${ret.id}/pay`, { method: "bank", reference: "X1" })).status === 403 && (await accountant.get("/api/finance/summary")).body.depositsToReturn >= 1);
   check("deposit return: the transfer reference is needed (400)", (await accountant.post(`/api/finance/deposits/${ret.id}/pay`, { method: "bank" })).status === 400);
+  // ── 19. One list of tickets
+  const tStaff = (await staff.get("/api/tickets")).body, tFin = (await accountant.get("/api/tickets")).body, tRenter = (await renter.client.get("/api/tickets")).body, tOwner = (await owner.client.get("/api/tickets")).body;
+  const depTicket = tStaff.items?.find((row: any) => row.kind === "deposit" && row.ref.id === tenancyId);
+  check("tickets: the team sees the deposit ticket, waiting for the accountant", Boolean(depTicket) && depTicket.waiting === "accountant" && depTicket.steps.length === 3 && depTicket.ref.type === "tenancy", depTicket);
+  const finDep = tFin.items?.find((row: any) => row.kind === "deposit" && row.ref.id === tenancyId);
+  check("tickets: for the accountant it is theirs to act on, and counts in mine", Boolean(finDep) && finDep.mine === true && tFin.mine >= 1, finDep);
+  check("tickets: the tenant sees it, the owner does not", tRenter.items?.some((row: any) => row.kind === "deposit" && row.ref.id === tenancyId) && !tOwner.items?.some((row: any) => row.kind === "deposit" && row.ref.id === tenancyId));
+  check("tickets: every ticket carries a kind, steps and who it waits for", tStaff.items?.every((row: any) => ["rent", "repair", "payment", "moveout", "deposit"].includes(row.kind) && row.steps.length >= 3 && typeof row.key === "string"));
+  check("tickets: a stranger sees none of them, and a signed-out visitor is refused (401)", (await stranger.client.get("/api/tickets")).body.items.every((row: any) => !String(row.ref.id).includes(tenancyId)) && (await new Client().get("/api/tickets")).status === 401);
   const returned = await accountant.post(`/api/finance/deposits/${ret.id}/pay`, { method: "bank", reference: "BDO-REFUND-DEP-1" });
   check("deposit return: the accountant sends it and the tenant is told", returned.status === 200 && returned.body.status === "Paid" && returned.body.paidBy === "Smoke Accountant" && (await note(renter.client)).some((item: any) => item.title === "Your deposit was returned"), returned.body);
   check("deposit return: it cannot be paid or changed again (409)", (await accountant.post(`/api/finance/deposits/${ret.id}/pay`, { method: "bank", reference: "BDO-2" })).status === 409 && (await staff.post(`/api/tenancies/${tenancyId}/deposit-return`, { items: [] })).status === 409);

@@ -219,3 +219,8 @@ src/modules        auth, users, properties, units, files, public, tenancies,
                    notifications, announcements, settings, audit
 src/jobs           background worker (mail queue, cleanup)
 ```
+
+## Tickets: one list of jobs
+
+`GET /api/tickets` returns every job that needs a person, for whoever asks. A ticket is not a new record. It is a rent request, a repair, a payment waiting to be matched, a move-out, or a deposit to return, each with its steps, who it is waiting for (`waiting`), and whether that is the person asking (`mine`). Each person only gets the tickets they may see: the team sees all, the accountant sees payments, deposits and rent-request money, an owner sees their own homes, and a renter sees their own. Moving-out and deposit tickets carry their facts (`facts`); rent requests, repairs and payments open the existing pages (`ref.type` and `ref.id`).
+
