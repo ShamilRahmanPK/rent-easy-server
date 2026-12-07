@@ -99,6 +99,8 @@ publicRouter.get("/listings", async (request, response) => {
         province: unit.property.province,
         landmark: unit.property.landmark,
         country: unit.property.country,
+        // Lets the search page place the home on its map.
+        location: unit.property.latitude !== null && unit.property.longitude !== null ? { latitude: unit.property.latitude, longitude: unit.property.longitude } : null,
       },
     };
   });

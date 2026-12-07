@@ -66,6 +66,9 @@ export function buildListingWhere(query: ListingQuery): Prisma.UnitWhereInput {
               { name: { contains: query.q } },
               { city: { contains: query.q } },
               { streetAddress: { contains: query.q } },
+              { province: { contains: query.q } },
+              { landmark: { contains: query.q } },
+              { buildingName: { contains: query.q } },
             ],
           }
         : {}),
