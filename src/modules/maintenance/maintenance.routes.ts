@@ -15,6 +15,7 @@ import { notifyAdmins, notifyUser } from "../../services/notifications.js";
 import { removeStoredFiles, serializeFile, storePrivateFile } from "../../services/files.js";
 import {
   ACTIVE_STATUSES,
+  actionsFor,
   MAX_MAINTENANCE_FILES,
   allowedNext,
   loadMaintenanceFor,
@@ -134,6 +135,19 @@ maintenanceRouter.post("/:id/photos", uploadLimiter, documentUpload(MAX_MAINTENA
   }
   await writeAudit({ request, actorId: user.id, action: "maintenance.add_photos", entity: "MaintenanceRequest", entityId: record.id, after: { count: created.length } });
   response.status(201).json(created.map(serializeFile));
+});
+
+maintenanceRouter.delete("/:id/photos/:fileId", async (request, response) => {
+  const user = currentUser(request);
+  const record = await loadMaintenanceFor(user, routeParam(request, "id"));
+  if (record.status === "Closed" || record.status === "Cancelled") throw conflict("This request is finished, so its photos stay as they are");
+  if (!actionsFor(user, record).includes("removephoto")) throw forbidden("Only the team and the tenant can remove a photo");
+  const file = record.files.find((item) => item.id === routeParam(request, "fileId"));
+  if (!file) throw notFound("That photo is not on this request");
+  await prisma.fileAsset.delete({ where: { id: file.id } });
+  await removeStoredFiles(file.storagePath, file.thumbPath);
+  await writeAudit({ request, actorId: user.id, action: "maintenance.remove_photo", entity: "MaintenanceRequest", entityId: record.id, before: { name: file.originalName } });
+  response.status(204).end();
 });
 
 // ───────────── Talk and change the status ─────────────

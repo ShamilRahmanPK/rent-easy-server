@@ -58,7 +58,7 @@ export async function listTickets(user: AuthUser): Promise<Ticket[]> {
   };
 
   // Rent requests.
-  const cases = await prisma.rentRequest.findMany({ where: { status: "Pending", ...(staff || finance || isAccountant(user) ? {} : { OR: [{ userId: user.id }, { unit: { property: { ownerId: user.id } } }] }) }, include: caseInclude, orderBy: { lastActivityAt: "desc" }, take: 200 });
+  const cases = await prisma.rentRequest.findMany({ where: { status: "Pending", ...(staff || finance || isAccountant(user) ? {} : { OR: [{ userId: user.id }, { unit: { property: { ownerId: user.id } } }] }) }, include: caseInclude, orderBy: { lastActivityAt: "desc" }, take: 1000 });
   for (const record of cases) {
     const view = viewOf(user, record);
     if (!view) continue;
@@ -68,7 +68,7 @@ export async function listTickets(user: AuthUser): Promise<Ticket[]> {
   }
 
   // Repairs. The accountant is not part of a repair.
-  const repairs = await prisma.maintenanceRequest.findMany({ where: { status: { in: ACTIVE }, ...(staff ? {} : { OR: [{ reportedById: user.id }, { tenancy: { tenantId: user.id } }, { unit: { property: { ownerId: user.id } } }] }) }, include: maintenanceInclude, orderBy: { updatedAt: "desc" }, take: 200 });
+  const repairs = await prisma.maintenanceRequest.findMany({ where: { status: { in: ACTIVE }, ...(staff ? {} : { OR: [{ reportedById: user.id }, { tenancy: { tenantId: user.id } }, { unit: { property: { ownerId: user.id } } }] }) }, include: maintenanceInclude, orderBy: { updatedAt: "desc" }, take: 1000 });
   for (const record of repairs) {
     const sides = sidesOf(user, record);
     if (sides.length === 0) continue;
@@ -83,7 +83,7 @@ export async function listTickets(user: AuthUser): Promise<Ticket[]> {
     where: { check: { in: ["Claimed", "Unchecked"] }, invoice: { status: { not: "Void" }, ...(staff || finance ? {} : { tenantId: user.id }) } },
     include: { invoice: { include: { tenant: { select: { fullName: true } }, tenancy: { include: { unit: { include: { property: { select: { name: true } } } } } } } } },
     orderBy: { createdAt: "desc" },
-    take: 200,
+    take: 1000,
   });
   for (const payment of payments) {
     const invoice = payment.invoice;
@@ -96,7 +96,7 @@ export async function listTickets(user: AuthUser): Promise<Ticket[]> {
     where: { OR: [{ noticeGivenAt: { not: null }, status: "Active" }, { status: "Ended", OR: [{ depositReturn: null }, { depositReturn: { status: "Proposed" } }] }], ...involved({ tenantId: user.id }) },
     include: { tenant: { select: { fullName: true } }, unit: { include: { property: { select: { name: true, ownerId: true } } } }, depositReturn: true },
     orderBy: { updatedAt: "desc" },
-    take: 200,
+    take: 1000,
   });
   for (const tenancy of tenancies) {
     const isTenant = tenancy.tenantId === user.id;

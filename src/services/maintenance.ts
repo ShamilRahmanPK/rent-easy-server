@@ -58,6 +58,8 @@ export function actionsFor(user: AuthUser, record: MaintenanceRecord): string[] 
   const sides2 = sidesOf(user, record);
   const finished = record.status === "Closed" || record.status === "Cancelled";
   if (!finished) actions.push("comment", "upload");
+  // Photos can be taken away by the team and by the tenant, not by the owner, while the request is still open.
+  if (!finished && (sides2.includes("staff") || sides2.includes("tenant"))) actions.push("removephoto");
   if (sides2.includes("staff") && !finished) actions.push("estimate", "cost");
   if (sides2.includes("owner") && record.approval === "Asked" && !finished) actions.push("decide");
   return actions;
