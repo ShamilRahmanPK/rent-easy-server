@@ -13,6 +13,9 @@ export interface NotifyInput {
   message: string;
   // Front-end path, for example "/properties/abc". Emails turn it into a full URL.
   link?: string;
+  // When true, an unread notification of the same type and link is refreshed instead of adding another one.
+  // Used for repeated edits, so one round of changes is one notice.
+  collapseUnread?: boolean;
   email?: { template: string; variables?: Record<string, string> };
 }
 
@@ -28,7 +31,13 @@ export async function notifyUser(input: NotifyInput): Promise<void> {
 
     const essential = input.email ? isEssentialTemplate(input.email.template) : false;
 
-    if (user.notifyInApp || essential) {
+    const existing = input.collapseUnread && (user.notifyInApp || essential)
+      ? await prisma.notification.findFirst({ where: { userId: input.userId, type: input.type, link: input.link ?? null, readAt: null }, select: { id: true } })
+      : null;
+
+    if (existing) {
+      await prisma.notification.update({ where: { id: existing.id }, data: { title: input.title, message: input.message, createdAt: new Date() } });
+    } else if (user.notifyInApp || essential) {
       await prisma.notification.create({
         data: {
           userId: input.userId,

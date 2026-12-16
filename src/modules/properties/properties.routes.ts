@@ -187,6 +187,7 @@ propertiesRouter.patch("/:id", requireAuth, async (request, response) => {
     await notifyUser({
       userId: property.ownerId,
       type: "property.edited",
+      collapseUnread: true,
       title: "Your property was edited by an admin",
       message: `An admin updated the details of ${updated.name}.`,
       link: `/properties/${property.id}`,
