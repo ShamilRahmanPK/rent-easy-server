@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import sharp from "sharp";
@@ -39,18 +40,27 @@ async function writeFile(storagePath: string, data: Buffer): Promise<void> {
   await fs.writeFile(absolute, data);
 }
 
-// Validates the bytes really are an image, then stores a large and a thumbnail version as WebP.
-export async function storeImage(
-  file: Express.Multer.File,
-  folder: string,
-  sizes: { large: number; thumb: number } = { large: 1600, thumb: 400 }
-): Promise<StoredImage> {
-  let large: Buffer;
-  let thumb: Buffer;
+// The middle size sits next to the large one, named by a rule, so no database column is needed.
+export const mediumPathOf = (storagePath: string) => storagePath.replace(/\.webp$/, "-md.webp");
+
+// Three WebP sizes: large for the photo viewer, medium for cards on a phone or a sharp screen, small for thumbnails.
+// The large one is kept big and gentle (quality 85) so photos stay crisp; the smaller ones keep pages light on mobile data.
+export async function makeSizes(input: Buffer, sizes: { large: number; medium: number; thumb: number } = { large: 1920, medium: 960, thumb: 400 }) {
+  const pipeline = () => sharp(input, { limitInputPixels: 60_000_000 }).rotate();
+  const resize = (width: number) => pipeline().resize({ width, withoutEnlargement: true });
+  const [large, medium, thumb] = await Promise.all([
+    resize(sizes.large).webp({ quality: 85, smartSubsample: true }).toBuffer(),
+    resize(sizes.medium).webp({ quality: 82, smartSubsample: true }).toBuffer(),
+    resize(sizes.thumb).webp({ quality: 78 }).toBuffer(),
+  ]);
+  return { large, medium, thumb };
+}
+
+// Validates the bytes really are an image, then stores a large, a medium and a thumbnail version as WebP.
+export async function storeImage(file: Express.Multer.File, folder: string, sizes: { large: number; thumb: number; medium?: number } = { large: 1920, thumb: 400 }): Promise<StoredImage> {
+  let made: Awaited<ReturnType<typeof makeSizes>>;
   try {
-    const pipeline = () => sharp(file.buffer, { limitInputPixels: 60_000_000 }).rotate();
-    large = await pipeline().resize({ width: sizes.large, withoutEnlargement: true }).webp({ quality: 82 }).toBuffer();
-    thumb = await pipeline().resize({ width: sizes.thumb, withoutEnlargement: true }).webp({ quality: 75 }).toBuffer();
+    made = await makeSizes(file.buffer, { large: sizes.large, medium: sizes.medium ?? Math.min(960, sizes.large), thumb: sizes.thumb });
   } catch {
     throw badRequest(`"${file.originalname}" is not a valid image`);
   }
@@ -58,9 +68,10 @@ export async function storeImage(
   const id = crypto.randomUUID();
   const storagePath = `${PUBLIC_DIR}/${folder}/${id}.webp`;
   const thumbPath = `${PUBLIC_DIR}/${folder}/${id}-thumb.webp`;
-  await writeFile(storagePath, large);
-  await writeFile(thumbPath, thumb);
-  return { storagePath, thumbPath, sizeBytes: large.length };
+  await writeFile(storagePath, made.large);
+  await writeFile(mediumPathOf(storagePath), made.medium);
+  await writeFile(thumbPath, made.thumb);
+  return { storagePath, thumbPath, sizeBytes: made.large.length };
 }
 
 // Stores a PDF or image in the private folder, which is never served statically.
@@ -89,9 +100,11 @@ export async function storePrivateFile(file: Express.Multer.File, folder: string
 }
 
 export async function removeStoredFiles(...storagePaths: Array<string | null | undefined>): Promise<void> {
+  const wanted = storagePaths.filter((value): value is string => Boolean(value));
+  // A photo also has a medium copy next to it.
+  const withMedium = [...wanted, ...wanted.filter((value) => /\.webp$/.test(value) && !/-(thumb|md)\.webp$/.test(value)).map(mediumPathOf)];
   await Promise.all(
-    storagePaths
-      .filter((value): value is string => Boolean(value))
+    withMedium
       .map(async (storagePath) => {
         try {
           await fs.unlink(resolveStoredPath(storagePath));
@@ -104,6 +117,37 @@ export async function removeStoredFiles(...storagePaths: Array<string | null | u
 
 const publicUrl = (storagePath: string) => `/uploads/${storagePath.replace(/^public\//, "")}`;
 
+const mediumKnown = new Set<string>();
+// Older photos get their medium copy a little after the server starts, so look before promising one.
+function hasMedium(storagePath: string): boolean {
+  if (!/\.webp$/.test(storagePath) || /-(thumb|md)\.webp$/.test(storagePath)) return false;
+  if (mediumKnown.has(storagePath)) return true;
+  const found = existsSync(resolveStoredPath(mediumPathOf(storagePath)));
+  if (found) mediumKnown.add(storagePath);
+  return found;
+}
+
+// Makes the medium copy for photos uploaded before it existed. Safe to run again: it only fills what is missing.
+export async function backfillMediumPhotos(): Promise<void> {
+  const { prisma } = await import("../lib/prisma.js");
+  const rows = await prisma.fileAsset.findMany({ where: { isPrivate: false, storagePath: { endsWith: ".webp" } }, select: { storagePath: true } });
+  let made = 0;
+  for (const row of rows) {
+    if (/-(thumb|md)\.webp$/.test(row.storagePath)) continue;
+    const target = resolveStoredPath(mediumPathOf(row.storagePath));
+    if (existsSync(target)) continue;
+    try {
+      const source = await fs.readFile(resolveStoredPath(row.storagePath));
+      const medium = await sharp(source, { limitInputPixels: 60_000_000 }).resize({ width: 960, withoutEnlargement: true }).webp({ quality: 82, smartSubsample: true }).toBuffer();
+      await fs.writeFile(target, medium);
+      made += 1;
+    } catch {
+      // A missing or unreadable file is skipped.
+    }
+  }
+  if (made > 0) console.log(`[jobs] made a medium copy for ${made} photos`);
+}
+
 export function serializeFile(asset: FileAsset) {
   return {
     id: asset.id,
@@ -115,6 +159,7 @@ export function serializeFile(asset: FileAsset) {
     isPrivate: asset.isPrivate,
     url: asset.isPrivate ? null : publicUrl(asset.storagePath),
     thumbUrl: asset.thumbPath && !asset.isPrivate ? publicUrl(asset.thumbPath) : null,
+    mediumUrl: !asset.isPrivate && hasMedium(asset.storagePath) ? publicUrl(mediumPathOf(asset.storagePath)) : null,
     downloadUrl: asset.isPrivate ? `/api/files/${asset.id}/download` : null,
     createdAt: asset.createdAt,
   };

@@ -1,3 +1,4 @@
+import { normalizeCity } from "../../lib/cityNames.js";
 import { packList } from "../../lib/listColumn.js";
 import { Router } from "express";
 import type { Prisma } from "@prisma/client";
@@ -8,7 +9,7 @@ import { badRequest, conflict, forbidden, notFound, unprocessable } from "../../
 import { pageResult, pageWindow, paginationSchema } from "../../lib/pagination.js";
 import { prisma } from "../../lib/prisma.js";
 import { serializeProperty } from "../../lib/propertySerializers.js";
-import { AMENITIES } from "../../lib/validation.js";
+import { AMENITY_TAGS } from "../../lib/validation.js";
 import { toUnitData, unitFields } from "../units/unit.schema.js";
 import { currentUser, isStaff, isSuperAdmin, requireAuth, requireStaff, requireVerifiedEmail } from "../../middleware/auth.js";
 import { uploadLimiter } from "../../middleware/rateLimit.js";
@@ -33,7 +34,7 @@ const propertyFields = z.object({
   propertyType: z.enum(["apartment_building", "condominium", "house", "townhouse", "commercial"]),
   description: z.string().trim().max(2000).nullable().optional(),
   streetAddress: z.string().trim().min(1, "Street address is required").max(200),
-  city: z.string().trim().min(1, "City is required").max(100),
+  city: z.string().trim().min(1, "City is required").max(100).transform(normalizeCity),
   province: z.string().trim().min(1, "Province or state is required").max(100),
   postalCode: z.string().trim().max(20).nullable().optional(),
   landmark: z.string().trim().max(120).nullable().optional(),
@@ -43,7 +44,7 @@ const propertyFields = z.object({
   yearBuilt: z.coerce.number().int().min(1800).max(currentYear + 5).nullable().optional(),
   totalFloors: z.coerce.number().int().min(1).max(200).nullable().optional(),
   parkingSlots: z.coerce.number().int().min(0).max(10000).nullable().optional(),
-  amenities: z.array(z.enum(AMENITIES)).max(AMENITIES.length).optional(),
+  amenities: z.array(z.enum(AMENITY_TAGS)).max(AMENITY_TAGS.length).optional(),
   kind: z.enum(["house", "flat", "building"]),
   rentMode: z.enum(["whole", "by_room"]),
   buildingName: z.string().trim().max(120).nullable().optional(),

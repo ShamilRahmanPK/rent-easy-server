@@ -10,8 +10,8 @@ import { pageResult } from "../../lib/pagination.js";
 import { prisma } from "../../lib/prisma.js";
 import { money } from "../../lib/serializers.js";
 import { photosOf, serializeUnit } from "../../lib/propertySerializers.js";
-import { AMENITIES } from "../../lib/validation.js";
-import { buildListingWhere, listingQuerySchema, publiclyVisible } from "../../services/listingSearch.js";
+import { AMENITY_TAGS } from "../../lib/validation.js";
+import { buildListingWhere, distanceKm, listingQuerySchema, publiclyVisible } from "../../services/listingSearch.js";
 import { publicLimiter } from "../../middleware/rateLimit.js";
 import { getDealSettings } from "../../services/deals.js";
 import { countImpressions, countView } from "../../services/listingStats.js";
@@ -44,29 +44,50 @@ publicRouter.get("/filters", async (_request, response) => {
     cityCounts: cityRows,
     rent: { min: money(rent._min.monthlyRent), max: money(rent._max.monthlyRent) },
     propertyTypes: ["apartment_building", "condominium", "house", "townhouse", "commercial"],
-    amenities: AMENITIES,
+    amenities: AMENITY_TAGS,
   });
 });
 
 publicRouter.get("/listings", async (request, response) => {
   const query = listingQuerySchema.parse(request.query);
 
-  const where = buildListingWhere(query);
+  const baseWhere = buildListingWhere(query);
+  const near = query.nearLat !== undefined && query.nearLng !== undefined ? { lat: query.nearLat, lng: query.nearLng } : null;
+  const include = { files: { where: { kind: "unit_photo" as const } }, property: { include: { files: { where: { kind: "property_photo" as const } } } } };
 
-  const orderBy: Prisma.UnitOrderByWithRelationInput[] =
-    query.sort === "price_asc" ? [{ monthlyRent: "asc" }, { id: "asc" }] : query.sort === "price_desc" ? [{ monthlyRent: "desc" }, { id: "asc" }] : [{ createdAt: "desc" }, { id: "asc" }];
+  let total: number;
+  let units: Awaited<ReturnType<typeof prisma.unit.findMany<{ include: typeof include }>>>;
+  const distances = new Map<string, number>();
+  const currency = await getCurrency();
 
-  const [total, units, currency] = await Promise.all([
-    prisma.unit.count({ where }),
-    prisma.unit.findMany({
-      where,
-      orderBy,
-      skip: (query.page - 1) * query.pageSize,
-      take: query.pageSize,
-      include: { files: { where: { kind: "unit_photo" } }, property: { include: { files: { where: { kind: "property_photo" } } } } },
-    }),
-    getCurrency(),
-  ]);
+  if (near) {
+    // Homes with a pin on the map, inside the radius, nearest first. A renter's search is small enough to measure in memory.
+    const pinned = await prisma.unit.findMany({
+      where: { ...baseWhere, property: { ...(baseWhere.property as Prisma.PropertyWhereInput), latitude: { not: null }, longitude: { not: null } } },
+      select: { id: true, createdAt: true, monthlyRent: true, property: { select: { latitude: true, longitude: true } } },
+    });
+    const inside = pinned
+      .map((row) => ({ ...row, km: distanceKm(near.lat, near.lng, row.property.latitude as number, row.property.longitude as number) }))
+      .filter((row) => row.km <= query.radiusKm);
+    inside.sort((a, b) =>
+      query.sort === "price_asc" ? Number(a.monthlyRent) - Number(b.monthlyRent)
+      : query.sort === "price_desc" ? Number(b.monthlyRent) - Number(a.monthlyRent)
+      : query.sort === "newest" ? b.createdAt.getTime() - a.createdAt.getTime()
+      : a.km - b.km);
+    total = inside.length;
+    const pageRows = inside.slice((query.page - 1) * query.pageSize, query.page * query.pageSize);
+    pageRows.forEach((row) => distances.set(row.id, row.km));
+    const found = await prisma.unit.findMany({ where: { id: { in: pageRows.map((row) => row.id) } }, include });
+    const byId = new Map(found.map((unit) => [unit.id, unit]));
+    units = pageRows.map((row) => byId.get(row.id)).filter((unit): unit is NonNullable<typeof unit> => !!unit);
+  } else {
+    const orderBy: Prisma.UnitOrderByWithRelationInput[] =
+      query.sort === "price_asc" ? [{ monthlyRent: "asc" }, { id: "asc" }] : query.sort === "price_desc" ? [{ monthlyRent: "desc" }, { id: "asc" }] : [{ createdAt: "desc" }, { id: "asc" }];
+    [total, units] = await Promise.all([
+      prisma.unit.count({ where: baseWhere }),
+      prisma.unit.findMany({ where: baseWhere, orderBy, skip: (query.page - 1) * query.pageSize, take: query.pageSize, include }),
+    ]);
+  }
 
   const items = units.map((unit) => {
     const gallery = [...photosOf(unit.files, "unit_photo"), ...photosOf(unit.property.files, "property_photo")].slice(0, 5);
@@ -85,6 +106,7 @@ publicRouter.get("/listings", async (request, response) => {
       availableFrom: unit.availableFrom ? unit.availableFrom.toISOString().slice(0, 10) : null,
       coverPhoto: cover,
       photos: gallery,
+      distanceKm: distances.has(unit.id) ? Math.round((distances.get(unit.id) as number) * 10) / 10 : null,
       utilities: unit.utilities,
       petsAllowed: unit.petsAllowed,
       minLeaseMonths: unit.minLeaseMonths,

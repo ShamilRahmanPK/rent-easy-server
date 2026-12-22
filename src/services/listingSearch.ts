@@ -1,7 +1,8 @@
 import type { Prisma } from "@prisma/client";
 import { z } from "zod";
+import { normalizeCity } from "../lib/cityNames.js";
 import { containsAllItems } from "../lib/listColumn.js";
-import { AMENITIES } from "../lib/validation.js";
+import { AMENITY_TAGS } from "../lib/validation.js";
 
 // A unit is public only while it is vacant and its property is approved and listed.
 export const publiclyVisible: Prisma.UnitWhereInput = {
@@ -39,8 +40,12 @@ export const listingQuerySchema = z.object({
     .string()
     .optional()
     .transform((value) => (value ? value.split(",").map((item) => item.trim()).filter(Boolean) : []))
-    .pipe(z.array(z.enum(AMENITIES))),
-  sort: z.enum(["newest", "price_asc", "price_desc"]).default("newest"),
+    .pipe(z.array(z.enum(AMENITY_TAGS))),
+  // "Near me": where the renter is (from the phone or browser) and how far to look, in kilometres.
+  nearLat: z.coerce.number().min(-90).max(90).optional(),
+  nearLng: z.coerce.number().min(-180).max(180).optional(),
+  radiusKm: z.coerce.number().min(0.5).max(100).default(5),
+  sort: z.enum(["newest", "price_asc", "price_desc", "nearest"]).default("newest"),
 });
 
 
@@ -57,7 +62,7 @@ export function buildListingWhere(query: ListingQuery): Prisma.UnitWhereInput {
     property: {
       approvalStatus: "Approved",
       listingStatus: "Listed",
-      ...(query.city ? { city: { equals: query.city } } : {}),
+      ...(query.city ? { city: { equals: normalizeCity(query.city) } } : {}),
       ...(query.propertyType ? { propertyType: query.propertyType } : {}),
       ...(query.amenities.length > 0 ? { AND: containsAllItems(query.amenities).map((condition) => ({ amenities: condition })) } : {}),
       ...(query.q
@@ -83,10 +88,24 @@ export function normalizeSearchQuery(raw: string): string {
   const params = new URLSearchParams(raw.replace(/^\?/, ""));
   params.delete("page");
   params.delete("pageSize");
+  // Where someone is standing is not part of a search worth saving.
+  params.delete("nearLat");
+  params.delete("nearLng");
+  params.delete("radiusKm");
+  if (params.get("sort") === "nearest") params.delete("sort");
   const keep = [...params.entries()].filter(([, value]) => value !== "").sort(([a], [b]) => a.localeCompare(b));
   return new URLSearchParams(keep).toString();
 }
 
 export function parseSearchQuery(raw: string): ListingQuery {
   return listingQuerySchema.parse(Object.fromEntries(new URLSearchParams(raw)));
+}
+
+// Straight-line distance between two points on the earth, in kilometres.
+export function distanceKm(aLat: number, aLng: number, bLat: number, bLng: number): number {
+  const rad = (degrees: number) => (degrees * Math.PI) / 180;
+  const dLat = rad(bLat - aLat);
+  const dLng = rad(bLng - aLng);
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(aLat)) * Math.cos(rad(bLat)) * Math.sin(dLng / 2) ** 2;
+  return 6371 * 2 * Math.asin(Math.min(1, Math.sqrt(h)));
 }

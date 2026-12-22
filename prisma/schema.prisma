@@ -1077,3 +1077,19 @@ model AuditLog {
   @@index([actorId, createdAt])
   @@index([createdAt])
 }
+
+// A ready-made reply the team can drop into a ticket conversation.
+model ReplyTemplate {
+  id          String   @id @default(cuid())
+  title       String   @db.VarChar(120)
+  body        String   @db.Text
+  // "all", or the kind of ticket it is for: rent, repair, payment, moveout, deposit.
+  kind        String   @default("all") @db.VarChar(20)
+  sortOrder   Int      @default(0)
+  active      Boolean  @default(true)
+  createdById String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([active, kind, sortOrder])
+}

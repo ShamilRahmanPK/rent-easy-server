@@ -40,6 +40,20 @@ export const AMENITIES = [
   "generator",
 ] as const;
 
+// What is close by. Owners tick these on the property; renters filter by them. They are kept in the same list as the amenities.
+export const NEARBY = [
+  "near_train",
+  "near_bus",
+  "near_school",
+  "near_mall",
+  "near_hospital",
+  "near_market",
+  "near_park",
+  "near_business",
+] as const;
+
+export const AMENITY_TAGS = [...AMENITIES, ...NEARBY] as const;
+
 export const UNIT_FEATURES = [
   "air_conditioning",
   "balcony",

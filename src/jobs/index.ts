@@ -5,6 +5,8 @@ import { prepareMonthlyDrafts } from "../services/payouts.js";
 import { expireReservations, nudgeStaleCases } from "../services/cases.js";
 import { closeStaleResolved } from "../services/maintenance.js";
 import { alertIntervalMs, runSavedSearchAlerts } from "../services/savedAlerts.js";
+import { backfillMediumPhotos } from "../services/files.js";
+import { tidyCityNames } from "../services/tidyData.js";
 import { completeDueTransfers } from "../services/transfers.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -48,6 +50,8 @@ export function startJobs(): () => void {
     setInterval(safely("maintenance", () => closeStaleResolved()), 60 * 60 * 1000),
     setInterval(safely("cleanup", cleanup), 6 * 60 * 60 * 1000),
     setTimeout(safely("cleanup", cleanup), 60_000),
+    setTimeout(safely("city names", () => tidyCityNames()), 15_000),
+    setTimeout(safely("photo sizes", () => backfillMediumPhotos()), 45_000),
   ];
   timers.forEach((timer) => timer.unref());
   return () => timers.forEach((timer) => clearInterval(timer));
